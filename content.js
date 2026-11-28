@@ -10,6 +10,7 @@
   const unavailable = new WeakSet();
   const encrypted = new WeakSet();
   const corsAttempted = new WeakMap();
+  const reloading = new WeakSet();
 
   let level = normalLevel;
   let audioContext;
@@ -56,45 +57,171 @@
   }
 
   function enableCors(player) {
+    reloading.add(player);
     corsAttempted.set(player, player.currentSrc);
     const savedTime = player.currentTime;
     const savedRate = player.playbackRate;
     const wasPlaying = !player.paused && !player.ended;
+    const originalSrc = player.currentSrc;
+    const originalPreload = player.getAttribute('preload');
+    const restoreEvents = ['loadedmetadata', 'durationchange', 'loadeddata', 'canplay', 'progress', 'seeked', 'playing'];
 
-    function cleanup() {
+    function stopLoadListeners() {
       player.removeEventListener('loadedmetadata', onLoaded);
-      player.removeEventListener('error', onError);
+      player.removeEventListener('error', onError, true);
     }
 
     function restorePlayback() {
-      if (Number.isFinite(savedTime) && savedTime > 0) {
+      let targetTime = null;
+      let seekApplied = false;
+      let seekSettled = false;
+      let stateApplied = false;
+      let retried = false;
+      let safetyTimer = 0;
+      let finishTimer = 0;
+      let finished = false;
+      let reloadingCleared = false;
+
+      function clearReloading() {
+        if (reloadingCleared) return;
+        reloadingCleared = true;
+        reloading.delete(player);
+        refreshPlayers();
+      }
+
+      function cleanup() {
+        if (finished) return;
+        finished = true;
+        for (const type of restoreEvents) player.removeEventListener(type, onRestore);
+        clearTimeout(safetyTimer);
+        clearTimeout(finishTimer);
+        if (originalPreload === null) player.removeAttribute('preload');
+        else player.setAttribute('preload', originalPreload);
+        clearReloading();
+      }
+
+      function isStale() {
+        if (!player.isConnected) return true;
+        return player.currentSrc !== originalSrc;
+      }
+
+      function resolveTarget(clamp) {
+        if (!Number.isFinite(savedTime) || savedTime <= 0) return 0;
+        if (!Number.isFinite(player.duration)) return 0;
+
+        const ranges = player.seekable;
+        for (let i = 0; i < ranges.length; i += 1) {
+          if (savedTime >= ranges.start(i) && savedTime <= ranges.end(i)) return savedTime;
+        }
+        if (!clamp) return null;
+        if (!ranges.length) return savedTime;
+        return Math.min(Math.max(savedTime, ranges.start(0)), ranges.end(ranges.length - 1));
+      }
+
+      function applyPlaybackState() {
+        if (stateApplied) return;
+        stateApplied = true;
+        player.playbackRate = savedRate;
+        if (wasPlaying) player.play().catch(() => {});
+        else player.pause();
+        // The seek has settled, so the reloaded player can be routed while the short retry window stays open.
+        clearReloading();
+        clearTimeout(finishTimer);
+        finishTimer = setTimeout(cleanup, 1000);
+      }
+
+      function attemptSeek() {
+        seekApplied = true;
         try {
-          player.currentTime = savedTime;
+          player.currentTime = targetTime;
         } catch {
           // Ignore seek errors on live or unseekable streams.
+          seekSettled = true;
+          applyPlaybackState();
+          return;
+        }
+        if (Math.abs(player.currentTime - targetTime) < 1) {
+          seekSettled = true;
+          applyPlaybackState();
         }
       }
-      player.playbackRate = savedRate;
-      if (wasPlaying) player.play().catch(() => {});
+
+      function scheduleSettleFallback() {
+        clearTimeout(safetyTimer);
+        safetyTimer = setTimeout(() => {
+          if (isStale()) {
+            cleanup();
+            return;
+          }
+          seekSettled = true;
+          applyPlaybackState();
+        }, 750);
+      }
+
+      function onRestore(event) {
+        if (isStale()) {
+          cleanup();
+          return;
+        }
+
+        player.playbackRate = savedRate;
+
+        if (
+          !retried &&
+          seekApplied &&
+          targetTime > 1 &&
+          player.currentTime < 1 &&
+          (event.type === 'canplay' || event.type === 'playing')
+        ) {
+          retried = true;
+          seekApplied = false;
+          seekSettled = false;
+          stateApplied = false;
+          clearTimeout(finishTimer);
+        }
+
+        if (targetTime === null) {
+          const target = resolveTarget(event.type === 'canplay');
+          if (target !== null) targetTime = target;
+        }
+
+        if (targetTime !== null && !seekSettled) {
+          if (targetTime <= 0) {
+            seekSettled = true;
+            applyPlaybackState();
+          } else if (event.type === 'seeked' || Math.abs(player.currentTime - targetTime) < 1) {
+            seekSettled = true;
+            applyPlaybackState();
+          } else {
+            if (!seekApplied || event.type === 'canplay') attemptSeek();
+            if (!seekSettled && (event.type === 'canplay' || event.type === 'playing')) {
+              scheduleSettleFallback();
+            }
+          }
+        }
+      }
+
+      for (const type of restoreEvents) player.addEventListener(type, onRestore);
+      if (player.readyState >= HTMLMediaElement.HAVE_METADATA) onRestore({ type: 'loadedmetadata' });
     }
 
     function onLoaded() {
-      cleanup();
+      stopLoadListeners();
+      restorePlayback();
+    }
+
+    function onError() {
+      stopLoadListeners();
+      unavailable.add(player);
+      player.removeAttribute('crossorigin');
+      player.load();
       restorePlayback();
       refreshPlayers();
     }
 
-    function onError() {
-      cleanup();
-      unavailable.add(player);
-      player.removeAttribute('crossorigin');
-      player.addEventListener('loadedmetadata', restorePlayback, { once: true });
-      player.load();
-      refreshPlayers();
-    }
-
+    if (player.preload === 'none') player.preload = 'metadata';
     player.addEventListener('loadedmetadata', onLoaded);
-    player.addEventListener('error', onError);
+    player.addEventListener('error', onError, true);
     player.crossOrigin = 'use-credentials';
     player.load();
   }
@@ -138,6 +265,11 @@
     for (const player of players) {
       if (!player.isConnected) {
         players.delete(player);
+        continue;
+      }
+      if (reloading.has(player)) {
+        playing += 1;
+        compatible += 1;
         continue;
       }
       if (player.paused || player.ended || player.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {

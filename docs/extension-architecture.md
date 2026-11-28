@@ -22,11 +22,11 @@ The Firefox extension lives directly at the repository root so `manifest.json` c
 
 ## Per-Tab State and Event Page Persistence
 
-`background.js` keeps non-default tab levels (`level !== 100`, integer `0`–`600`) in an in-memory `Map<tabId, number>` mirrored to `browser.storage.session` under `tabLevels`:
+`background.js` keeps non-default tab levels (`level !== 100`, integer `0`–`600`) in an in-memory `Map<tabId, number>` mirrored to `browser.storage.session` under `tabLevels`. It also keeps the `corsTabs` set of tabs boosted since their last navigation so CORS header injection survives Reset; see [cors-and-audio-routing.md](cors-and-audio-routing.md).
 
-- On event-page startup, `ready` hydrates `levels` once from `browser.storage.session` and flips `hydrated = true`.
-- `tabs.onRemoved` deletes the closed tab's entry from `levels` and persists the updated map.
-- `updateBadge(tabId, value)` displays `${value}%` on a `#2456a3` badge when boosted and clears the badge at `100%`. When the top frame (`sender.frameId === 0`) requests `get-level` after navigation, the badge is re-applied if the tab is boosted.
+- On event-page startup, `ready` hydrates `levels` and `corsTabs` once from `browser.storage.session` and flips `hydrated = true`.
+- `tabs.onRemoved` deletes the closed tab's entries from both `levels` and `corsTabs` and persists the updated state.
+- `updateBadge(tabId, value)` displays `${value}%` on a `#2456a3` badge when boosted and clears the badge at `100%`. When the top frame (`sender.frameId === 0`) requests `get-level` after navigation, the badge is re-applied if the tab is boosted, or `corsTabs` is cleared at `100%`.
 
 ## Message Flow
 

@@ -1,6 +1,6 @@
 # CORS Handling and Audio Routing
 
-Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes them through a per-frame `AudioContext` and `GainNode`, while `background.js` enables CORS on cross-origin `media` responses for boosted tabs.
+Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes them through a per-frame `AudioContext` and `GainNode`, while `background.js` enables CORS on cross-origin `media` responses for boosted and previously boosted tabs.
 
 ## Cross-Origin Media Header Injection (`background.js`)
 
@@ -9,20 +9,24 @@ Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes 
 - If the event page has not finished hydrating from `storage.session` (`!hydrated`), it returns `ready.then(() => handleHeaders(details))`; once hydrated, `handleHeaders` runs synchronously.
 - Ignores non-tab requests (`tabId < 0`), null/unparseable origins, and same-origin requests (`requestOrigin === mediaOrigin`, where `requestOrigin` comes from `details.originUrl || details.documentUrl`).
 - **Always on cross-origin `media`:** Calls `ensureVaryOrigin(headers)` so Firefox keys non-CORS and CORS cache entries separately. Without `Vary: Origin`, a video initially cached without CORS headers before boosting would fail from cache when reloaded with `crossOrigin`.
-- **Only when the tab is boosted (`levels.has(details.tabId)`):** Sets `Access-Control-Allow-Origin: <requestOrigin>` and `Access-Control-Allow-Credentials: true`. Unboosted tabs never receive modified CORS headers.
+- **When the tab is boosted (`levels.has(details.tabId)`) or has been boosted since its last navigation (`corsTabs.has(details.tabId)`):** Sets `Access-Control-Allow-Origin: <requestOrigin>` and `Access-Control-Allow-Credentials: true`. Fresh, never-boosted tabs never receive modified CORS headers.
+- `corsTabs` is a `Set<tabId>` persisted in `storage.session` alongside `tabLevels`. Every non-`100` `set-level` adds the tab; Reset (`100`) deliberately keeps it there, so videos already reloaded with `crossOrigin = 'use-credentials'` keep receiving CORS headers for later range and seek requests. `tabs.onRemoved` deletes the entry, and a top-frame `get-level` at `100` deletes it so a fresh navigation in an unboosted tab is never modified.
 
 ## In-Place `crossOrigin` Reload (`content.js`)
 
 `needsCorsReload(player)` returns `true` for a connected, eligible, unrouted cross-origin element (`url.protocol !== 'data:' && url.origin !== location.origin`) whose `crossOrigin === null` and whose current `currentSrc` has not already been attempted (`corsAttempted`, a `WeakMap<HTMLMediaElement, string>`).
 
 - While `level === 100`, `refreshPlayers()` counts `needsCorsReload(player)` elements as compatible without reloading them.
-- Once `level !== 100`, `enableCors(player)` records `currentSrc` in `corsAttempted`, snapshots `currentTime`, `playbackRate`, and playing state, sets `player.crossOrigin = 'use-credentials'`, and calls `player.load()`:
-  - On `loadedmetadata`: restores `currentTime`, `playbackRate`, and playback (`player.play()`), then calls `refreshPlayers()` so the now-CORS player is routed into Web Audio.
-  - On `error`: marks `unavailable.add(player)`, removes the `crossorigin` attribute, reloads at the saved timestamp to restore native playback, and refreshes status.
+- Once `level !== 100`, `enableCors(player)` records `currentSrc` in `corsAttempted`, snapshots `currentTime`, `playbackRate`, playing state, `currentSrc`, and the `preload` attribute, and adds the player to `reloading`. If `preload === 'none'`, it temporarily sets `preload = 'metadata'` so `player.load()` can reach `loadedmetadata`. `refreshPlayers()` keeps counting reloading players as active but does not route or re-reload them.
+- It sets `player.crossOrigin = 'use-credentials'`, calls `player.load()`, and listens for `loadedmetadata` plus capture-phase `error` (source child errors do not bubble).
+- `restorePlayback()` is shared by the CORS reload and the `error` rollback. It aborts if the element disconnects or `currentSrc` changes, re-applies `playbackRate`, and listens across `loadedmetadata`, `durationchange`, `loadeddata`, `canplay`, and `progress` for a seekable range covering the saved position. `canplay` makes a final clamped seek attempt; streams with a non-finite `duration` are treated as live and are not seeked.
+- A seek settles on `seeked` or when the position is within one second of the target; a short `canplay`/`playing` fallback prevents an unseekable reload from hanging. Only then is playback state applied: `player.play()` when previously playing, otherwise an explicit `player.pause()` so `<video autoplay>` cannot resume it. At that point `reloading` is cleared and status refreshed so the restored player can be routed immediately.
+- On the first `canplay`/`playing` after seeking, if the target is past one second and a site script has reset `currentTime` below one second, the saved position is re-applied once. A short retry window then removes temporary listeners and restores the original `preload` attribute.
+- On `error`: marks `unavailable.add(player)`, removes the `crossorigin` attribute, reloads, and reuses `restorePlayback()` so native playback resumes at the saved position without another CORS attempt.
 
 ## Player Discovery and Lazy Activation
 
-- `players` (`Set`), `watchedRoots` (`WeakSet`), `routed` (`WeakSet`), `unavailable` (`WeakSet`), `encrypted` (`WeakSet`), and `corsAttempted` (`WeakMap`) track frame-local state.
+- `players` (`Set`), `watchedRoots` (`WeakSet`), `routed` (`WeakSet`), `unavailable` (`WeakSet`), `encrypted` (`WeakSet`), `corsAttempted` (`WeakMap`), and `reloading` (`WeakSet`) track frame-local state.
 - Nothing is observed on idle tabs at `100%` until either `applyLevel` receives a non-`100` level or `query-status` arrives from the popup.
 - `watchRoot(root)` attaches capture-phase listeners for `playing`, `loadeddata`, `pause`, `ended`, `emptied`, and `encrypted`, starts `MutationObserver` (`{ childList: true, subtree: true }`), and runs `findPlayers(root)`.
 - `findPlayers(root)` traverses `root.querySelectorAll('*')`, records `HTMLMediaElement` instances, and recursively watches open `element.shadowRoot` trees.

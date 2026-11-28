@@ -3,7 +3,9 @@
 const normalLevel = 100;
 const maxLevel = 600;
 const storageKey = 'tabLevels';
+const corsStorageKey = 'corsTabs';
 const levels = new Map();
+const corsTabs = new Set();
 
 let hydrated = false;
 
@@ -49,9 +51,12 @@ function ensureVaryOrigin(headers) {
   }
 }
 
-async function saveLevels() {
+async function saveState() {
   try {
-    await browser.storage.session.set({ [storageKey]: Object.fromEntries(levels) });
+    await browser.storage.session.set({
+      [storageKey]: Object.fromEntries(levels),
+      [corsStorageKey]: [...corsTabs],
+    });
   } catch {
     // Keep in-memory state working even if session storage is unavailable.
   }
@@ -72,14 +77,24 @@ async function updateBadge(tabId, value) {
 }
 
 const ready = browser.storage.session
-  .get(storageKey)
+  .get([storageKey, corsStorageKey])
   .then((data) => {
     const saved = data[storageKey];
-    if (!saved || typeof saved !== 'object') return;
-    for (const [id, value] of Object.entries(saved)) {
-      const tabId = Number(id);
-      if (Number.isInteger(tabId) && isValidLevel(value) && value !== normalLevel) {
-        levels.set(tabId, value);
+    if (saved && typeof saved === 'object') {
+      for (const [id, value] of Object.entries(saved)) {
+        const tabId = Number(id);
+        if (Number.isInteger(tabId) && isValidLevel(value) && value !== normalLevel) {
+          levels.set(tabId, value);
+          corsTabs.add(tabId);
+        }
+      }
+    }
+
+    const savedCorsTabs = data[corsStorageKey];
+    if (Array.isArray(savedCorsTabs)) {
+      for (const id of savedCorsTabs) {
+        const tabId = Number(id);
+        if (Number.isInteger(tabId) && tabId >= 0) corsTabs.add(tabId);
       }
     }
   })
@@ -99,7 +114,7 @@ function handleHeaders(details) {
   // Keep non-CORS and CORS cache entries separate so reloading with crossOrigin hits the network.
   ensureVaryOrigin(headers);
 
-  if (levels.has(details.tabId)) {
+  if (levels.has(details.tabId) || corsTabs.has(details.tabId)) {
     setHeader(headers, 'Access-Control-Allow-Origin', requestOrigin);
     setHeader(headers, 'Access-Control-Allow-Credentials', 'true');
   }
@@ -115,8 +130,9 @@ browser.webRequest.onHeadersReceived.addListener(
 
 browser.tabs.onRemoved.addListener(async (tabId) => {
   await ready;
-  if (!levels.delete(tabId)) return;
-  await saveLevels();
+  const removedLevel = levels.delete(tabId);
+  const removedCors = corsTabs.delete(tabId);
+  if (removedLevel || removedCors) await saveState();
 });
 
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -128,7 +144,10 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
     return ready.then(async () => {
       const level = levels.get(tabId) ?? normalLevel;
-      if (sender.frameId === 0 && level !== normalLevel) await updateBadge(tabId, level);
+      if (sender.frameId === 0) {
+        if (level !== normalLevel) await updateBadge(tabId, level);
+        else if (corsTabs.delete(tabId)) await saveState();
+      }
       return { level };
     });
   }
@@ -139,11 +158,15 @@ browser.runtime.onMessage.addListener((message, sender) => {
     if (!Number.isInteger(tabId) || !isValidLevel(value)) return;
 
     return ready.then(async () => {
-      if (value === normalLevel) levels.delete(tabId);
-      else levels.set(tabId, value);
+      if (value === normalLevel) {
+        levels.delete(tabId);
+      } else {
+        levels.set(tabId, value);
+        corsTabs.add(tabId);
+      }
 
       await Promise.all([
-        saveLevels(),
+        saveState(),
         updateBadge(tabId, value),
         browser.tabs.sendMessage(tabId, { type: 'set-level', level: value }).catch(() => {}),
       ]);
