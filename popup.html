@@ -8,6 +8,7 @@
       color-scheme: light dark;
       --border: light-dark(#aeb7c3, #50555f);
       --accent: light-dark(#2456a3, #a8c7ff);
+      --meter-track: light-dark(#dfe4eb, #2b2f37);
     }
     body {
       margin: 0;
@@ -17,6 +18,10 @@
       background: light-dark(#ffffff, #17191e);
       color: light-dark(#20242b, #fafafa);
       font: 14px/1.4 system-ui, sans-serif;
+    }
+    body.sidebar {
+      width: auto;
+      min-width: 0;
     }
     .row {
       display: flex;
@@ -32,7 +37,7 @@
     }
     input {
       width: 100%;
-      margin: 12px 0;
+      margin: 12px 0 8px;
       accent-color: var(--accent);
     }
     button {
@@ -60,14 +65,85 @@
       color: light-dark(#4b5563, #d2d5de);
       font-size: 12px;
     }
+    #status {
+      flex: 1;
+    }
+    .meter {
+      position: relative;
+      height: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      background: var(--meter-track);
+    }
+    .meter-fill {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        90deg,
+        #22c55e 0%,
+        #22c55e 80%,
+        #eab308 80%,
+        #eab308 95%,
+        #ef4444 95%,
+        #ef4444 100%
+      );
+      clip-path: inset(0 100% 0 0);
+    }
+    .meter-peak {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      display: none;
+      width: 2px;
+      margin-left: -1px;
+      background: light-dark(#111827, #f8fafc);
+      box-shadow: 0 0 2px light-dark(#ffffff, #000000);
+    }
+    .meter-meta {
+      justify-content: space-between;
+      margin: 4px 0 8px;
+      color: light-dark(#4b5563, #d2d5de);
+      font-size: 11px;
+    }
+    .clip {
+      color: #ef4444;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    .clip[hidden] {
+      display: none;
+    }
+    #pin {
+      flex: none;
+    }
   </style>
 </head>
 <body>
   <div class="row">
     <label for="level">Volume boost</label>
     <output id="value" for="level">100%</output>
+    <button id="pin" type="button">Pin</button>
   </div>
   <input id="level" type="range" min="0" max="600" step="5" value="100" aria-valuetext="100%">
+  <div
+    id="meter"
+    class="meter"
+    role="meter"
+    aria-label="Audio level"
+    aria-valuemin="-60"
+    aria-valuemax="0"
+    aria-valuenow="-60"
+  >
+    <div id="meter-fill" class="meter-fill"></div>
+    <div id="meter-peak" class="meter-peak"></div>
+  </div>
+  <div class="row meter-meta">
+    <span>-60 dBFS</span>
+    <span id="clip" class="clip" hidden>CLIP</span>
+    <span>0 dBFS</span>
+  </div>
   <div class="row">
     <button id="reset" type="button" disabled>Reset</button>
     <span id="status" role="status"></span>

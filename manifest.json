@@ -45,6 +45,15 @@
       "32": "icon.svg"
     }
   },
+  "sidebar_action": {
+    "default_title": "Tab Volume Booster",
+    "default_panel": "popup.html",
+    "default_icon": {
+      "16": "icon.svg",
+      "32": "icon.svg"
+    },
+    "open_at_install": false
+  },
   "commands": {
     "_execute_action": {
       "suggested_key": {

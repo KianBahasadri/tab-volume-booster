@@ -11,10 +11,16 @@
   const encrypted = new WeakSet();
   const corsAttempted = new WeakMap();
   const reloading = new WeakSet();
+  const meterPorts = new Set();
+  const meterIntervalMs = 33;
 
   let level = normalLevel;
   let audioContext;
   let gain;
+  let analyser;
+  let meterBuffer;
+  let meterTimer = 0;
+  let lastMeterPeak = 0;
   let lastStatusKey = '';
 
   function canRoute(player) {
@@ -245,22 +251,64 @@
   function startAudio() {
     audioContext = new AudioContext();
     gain = audioContext.createGain();
+    analyser = audioContext.createAnalyser();
+    analyser.fftSize = 2048;
+    meterBuffer = new Float32Array(analyser.fftSize);
     gain.gain.value = level / normalLevel;
-    gain.connect(audioContext.destination);
+    gain.connect(analyser);
+    analyser.connect(audioContext.destination);
     audioContext.addEventListener('statechange', () => refreshPlayers());
     resumeAudio();
   }
 
   function resumeAudio() {
-    if (level !== normalLevel && audioContext?.state === 'suspended') {
+    if ((level !== normalLevel || meterPorts.size) && audioContext?.state === 'suspended') {
       audioContext.resume().catch(() => refreshPlayers());
+    }
+  }
+
+  function startMetering() {
+    if (meterTimer || !meterPorts.size) return;
+    meterTimer = setInterval(sampleMeter, meterIntervalMs);
+  }
+
+  function stopMetering() {
+    if (!meterTimer) return;
+    clearInterval(meterTimer);
+    meterTimer = 0;
+    lastMeterPeak = 0;
+  }
+
+  function sampleMeter() {
+    if (!analyser || !meterPorts.size) return;
+
+    analyser.getFloatTimeDomainData(meterBuffer);
+    let peak = 0;
+    for (const sample of meterBuffer) {
+      const magnitude = Math.abs(sample);
+      if (magnitude > peak) peak = magnitude;
+    }
+
+    if (peak === 0 && lastMeterPeak === 0) return;
+    lastMeterPeak = peak;
+
+    for (const port of meterPorts) {
+      try {
+        port.postMessage({ peak });
+      } catch {
+        // Ignore ports that closed before the next sample.
+      }
     }
   }
 
   function refreshPlayers(forceReport = false) {
     let playing = 0;
     let compatible = 0;
+    let metered = 0;
+    let unroutedCors = 0;
+    let meterable = 0;
     let restrictedAfterRouting = false;
+    const metering = meterPorts.size > 0;
 
     for (const player of players) {
       if (!player.isConnected) {
@@ -279,6 +327,7 @@
       playing += 1;
       if (needsCorsReload(player)) {
         if (level !== normalLevel) enableCors(player);
+        else unroutedCors += 1;
         compatible += 1;
         continue;
       }
@@ -286,15 +335,19 @@
         restrictedAfterRouting ||= routed.has(player);
         continue;
       }
-      if (level !== normalLevel && !routed.has(player)) {
+
+      meterable += 1;
+      if (level !== normalLevel || metering) {
         if (!audioContext) startAudio();
-        if (audioContext.state === 'running') route(player);
+        if (!routed.has(player) && audioContext.state === 'running') route(player);
       }
+      if (routed.has(player)) metered += 1;
       if (!unavailable.has(player)) compatible += 1;
     }
 
-    const suspended = compatible > 0 && level !== normalLevel && audioContext?.state !== 'running';
-    const statusKey = `${playing}:${compatible}:${restrictedAfterRouting}:${suspended}`;
+    const suspended =
+      meterable > 0 && (level !== normalLevel || metering) && audioContext?.state !== 'running';
+    const statusKey = `${playing}:${compatible}:${metered}:${unroutedCors}:${restrictedAfterRouting}:${suspended}`;
     if (!forceReport && statusKey === lastStatusKey) return;
     lastStatusKey = statusKey;
 
@@ -304,6 +357,8 @@
           type: 'frame-status',
           playing,
           compatible,
+          metered,
+          unroutedCors,
           restrictedAfterRouting,
           suspended,
         })
@@ -367,6 +422,21 @@
     }
     refreshPlayers(true);
   }
+
+  browser.runtime.onConnect.addListener((port) => {
+    if (port.name !== 'meter') return;
+
+    meterPorts.add(port);
+    if (!watchedRoots.has(document)) watchRoot(document);
+    else findPlayers(document);
+    if (audioContext) resumeAudio();
+    refreshPlayers(true);
+    startMetering();
+    port.onDisconnect.addListener(() => {
+      meterPorts.delete(port);
+      if (!meterPorts.size) stopMetering();
+    });
+  });
 
   browser.runtime.onMessage.addListener((message) => {
     if (!message || typeof message !== 'object') return;

@@ -169,6 +169,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
         saveState(),
         updateBadge(tabId, value),
         browser.tabs.sendMessage(tabId, { type: 'set-level', level: value }).catch(() => {}),
+        browser.runtime
+          .sendMessage({ type: 'level-changed', tabId, level: value })
+          .catch(() => {}),
       ]);
       return { level: value };
     });
