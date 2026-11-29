@@ -1,6 +1,6 @@
 # CORS Handling and Audio Routing
 
-Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes them through a per-frame `AudioContext` and `GainNode`, while `background.js` enables CORS on cross-origin `media` responses for boosted and previously boosted tabs.
+Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes them through a per-frame `AudioContext`, pre-gain analyser, `GainNode`, and post-gain limiter, while `background.js` enables CORS on cross-origin `media` responses for boosted and Auto-enabled tabs.
 
 ## Cross-Origin Media Header Injection (`background.js`)
 
@@ -9,15 +9,15 @@ Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes 
 - If the event page has not finished hydrating from `storage.session` (`!hydrated`), it returns `ready.then(() => handleHeaders(details))`; once hydrated, `handleHeaders` runs synchronously.
 - Ignores non-tab requests (`tabId < 0`), null/unparseable origins, and same-origin requests (`requestOrigin === mediaOrigin`, where `requestOrigin` comes from `details.originUrl || details.documentUrl`).
 - **Always on cross-origin `media`:** Calls `ensureVaryOrigin(headers)` so Firefox keys non-CORS and CORS cache entries separately. Without `Vary: Origin`, a video initially cached without CORS headers before boosting would fail from cache when reloaded with `crossOrigin`.
-- **When the tab is boosted (`levels.has(details.tabId)`) or has been boosted since its last navigation (`corsTabs.has(details.tabId)`):** Sets `Access-Control-Allow-Origin: <requestOrigin>` and `Access-Control-Allow-Credentials: true`. Fresh, never-boosted tabs never receive modified CORS headers.
-- `corsTabs` is a `Set<tabId>` persisted in `storage.session` alongside `tabLevels`. Every non-`100` `set-level` adds the tab; Reset (`100`) deliberately keeps it there, so videos already reloaded with `crossOrigin = 'use-credentials'` keep receiving CORS headers for later range and seek requests. `tabs.onRemoved` deletes the entry, and a top-frame `get-level` at `100` deletes it so a fresh navigation in an unboosted tab is never modified.
+- **When the tab is active (`levels.has(details.tabId)` or `autoTabs.has(details.tabId)`) or has been boosted since its last navigation (`corsTabs.has(details.tabId)`):** Sets `Access-Control-Allow-Origin: <requestOrigin>` and `Access-Control-Allow-Credentials: true`. Fresh, never-boosted tabs never receive modified CORS headers.
+- `corsTabs` is a `Set<tabId>` persisted in `storage.session` alongside `tabLevels` and `autoTabs`. Every non-`100` `set-state` and every Auto-on action adds the tab; Reset and Auto-off deliberately keep it there, so videos already reloaded with `crossOrigin = 'use-credentials'` keep receiving CORS headers for later range and seek requests. A top-frame state fetch at `auto === false` and `level === 100` deletes it so a fresh navigation in an inactive tab is never modified.
 
 ## In-Place `crossOrigin` Reload (`content.js`)
 
 `needsCorsReload(player)` returns `true` for a connected, eligible, unrouted cross-origin element (`url.protocol !== 'data:' && url.origin !== location.origin`) whose `crossOrigin === null` and whose current `currentSrc` has not already been attempted (`corsAttempted`, a `WeakMap<HTMLMediaElement, string>`).
 
-- While `level === 100`, `refreshPlayers()` counts `needsCorsReload(player)` elements as compatible without reloading them.
-- Once `level !== 100`, `enableCors(player)` records `currentSrc` in `corsAttempted`, snapshots `currentTime`, `playbackRate`, playing state, `currentSrc`, and the `preload` attribute, and adds the player to `reloading`. If `preload === 'none'`, it temporarily sets `preload = 'metadata'` so `player.load()` can reach `loadedmetadata`. `refreshPlayers()` keeps counting reloading players as active but does not route or re-reload them.
+- While the tab is inactive (`auto === false && level === 100`), `refreshPlayers()` counts `needsCorsReload(player)` elements as compatible without reloading them.
+- Once active (`auto || level !== 100`), `enableCors(player)` records `currentSrc` in `corsAttempted`, snapshots `currentTime`, `playbackRate`, playing state, `currentSrc`, and the `preload` attribute, and adds the player to `reloading`. If `preload === 'none'`, it temporarily sets `preload = 'metadata'` so `player.load()` can reach `loadedmetadata`. `refreshPlayers()` keeps counting reloading players as active but does not route or re-reload them.
 - It sets `player.crossOrigin = 'use-credentials'`, calls `player.load()`, and listens for `loadedmetadata` plus capture-phase `error` (source child errors do not bubble).
 - `restorePlayback()` is shared by the CORS reload and the `error` rollback. It aborts if the element disconnects or `currentSrc` changes, re-applies `playbackRate`, and listens across `loadedmetadata`, `durationchange`, `loadeddata`, `canplay`, and `progress` for a seekable range covering the saved position. `canplay` makes a final clamped seek attempt; streams with a non-finite `duration` are treated as live and are not seeked.
 - A seek settles on `seeked` or when the position is within one second of the target; a short `canplay`/`playing` fallback prevents an unseekable reload from hanging. Only then is playback state applied: `player.play()` when previously playing, otherwise an explicit `player.pause()` so `<video autoplay>` cannot resume it. At that point `reloading` is cleared and status refreshed so the restored player can be routed immediately.
@@ -27,17 +27,20 @@ Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes 
 ## Player Discovery and Lazy Activation
 
 - `players` (`Set`), `watchedRoots` (`WeakSet`), `routed` (`WeakSet`), `unavailable` (`WeakSet`), `encrypted` (`WeakSet`), `corsAttempted` (`WeakMap`), and `reloading` (`WeakSet`) track frame-local state.
-- Nothing is observed on idle tabs at `100%` until either `applyLevel` receives a non-`100` level or `query-status` arrives from the popup.
+- Nothing is observed on idle tabs (`auto === false && level === 100`) until `applyState` receives an active state or `query-status` arrives from the popup.
 - `watchRoot(root)` attaches capture-phase listeners for `playing`, `loadeddata`, `pause`, `ended`, `emptied`, and `encrypted`, starts `MutationObserver` (`{ childList: true, subtree: true }`), and runs `findPlayers(root)`.
 - `findPlayers(root)` traverses `root.querySelectorAll('*')`, records `HTMLMediaElement` instances, and recursively watches open `element.shadowRoot` trees.
 
-## Web Audio Graph and Gain Smoothing
+## Web Audio Graph, Auto Gain, and Limiting
 
 - `canRoute(player)` allows elements with no `mediaKeys`, not in `encrypted`/`unavailable`, empty `sinkId`, and either `srcObject instanceof MediaStream` or a `currentSrc` that is `data:`, same-origin (including same-origin `blob:` MSE URLs), or `crossOrigin !== null`.
-- `startAudio()` lazily creates one `AudioContext` and `GainNode` per frame (`gain.gain.value = level / 100`), connects `gain` to `destination`, and listens for `statechange`.
-- `resumeAudio()` resumes a suspended `AudioContext` on `startAudio()` and on any trusted capture-phase `pointerup` or non-repeat `keydown` in the frame.
-- `applyLevel(value)` ramps gain via `gain.gain.cancelScheduledValues(now)` + `gain.gain.setTargetAtTime(level / 100, now, 0.01)`.
-- `route(player)` checks `player.mozAudioCaptured` first (Firefox can otherwise allow a duplicate silent source node), then connects `audioContext.createMediaElementSource(player).connect(gain)` and records `routed.add(player)` or `unavailable.add(player)` on failure.
+- `startAudio()` lazily creates one `AudioContext` per frame with a pre-gain `AnalyserNode` (`fftSize = 2048`), a `GainNode`, and a `DynamicsCompressorNode` limiter. The graph is `createMediaElementSource → inputAnalyser → gain → limiter → destination`, with only one compressor created.
+- The built-in limiter is a clean peak guard: `threshold = -2 dB`, `knee = 0`, `ratio = 20`, `attack = 3 ms`, `release = 100 ms`, so boosted transients are caught after Auto or manual gain.
+- `resumeAudio()` resumes a suspended `AudioContext` while `auto || level !== 100`, both on `startAudio()` and on any trusted capture-phase `pointerup` or non-repeat `keydown` in the frame.
+- `applyState(level, auto)` validates both values, starts observation and routing when either is active, and reports `suspended` while active with a non-running context. Manual gain ramps with `setTargetAtTime(level / 100, now, 0.01)`; manual `0%` uses `setValueAtTime(0, now)` for strict silence. Auto-off immediately clears the sampling interval and reapplies the preserved manual gain.
+- `route(player)` checks `player.mozAudioCaptured` first (Firefox can otherwise allow a duplicate silent source node), then connects `audioContext.createMediaElementSource(player).connect(inputAnalyser)` and records `routed.add(player)` or `unavailable.add(player)` on failure.
+- Auto gain samples `inputAnalyser.getFloatTimeDomainData()` before the gain node, so it stays feedforward and cannot fight the limiter. The 75 ms interval runs only while Auto is on, the context is running, and at least one routed player is playing.
+- The controller targets `-16 dBFS` RMS with a `-45 dBFS` noise-floor hold, a `±1.5 dB` deadband, and a `0.25×`–`6.0×` clamp. Corrections below the target use a fast `0.1 s` attack; corrections above it use a slow `0.9 s` release; every change goes through `gain.gain.setTargetAtTime(...)`.
 
 ## Remaining Browser Limitations
 

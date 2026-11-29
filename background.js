@@ -3,8 +3,10 @@
 const normalLevel = 100;
 const maxLevel = 600;
 const storageKey = 'tabLevels';
+const autoStorageKey = 'autoTabs';
 const corsStorageKey = 'corsTabs';
 const levels = new Map();
+const autoTabs = new Set();
 const corsTabs = new Set();
 
 let hydrated = false;
@@ -55,6 +57,7 @@ async function saveState() {
   try {
     await browser.storage.session.set({
       [storageKey]: Object.fromEntries(levels),
+      [autoStorageKey]: [...autoTabs],
       [corsStorageKey]: [...corsTabs],
     });
   } catch {
@@ -62,22 +65,29 @@ async function saveState() {
   }
 }
 
-async function updateBadge(tabId, value) {
+async function updateBadge(tabId, value, auto) {
   try {
-    if (value === normalLevel) {
+    if (!auto && value === normalLevel) {
       await browser.action.setBadgeText({ tabId, text: '' });
       return;
     }
     await browser.action.setBadgeBackgroundColor({ tabId, color: '#2456a3' });
     await browser.action.setBadgeTextColor({ tabId, color: '#ffffff' });
-    await browser.action.setBadgeText({ tabId, text: `${value}%` });
+    await browser.action.setBadgeText({ tabId, text: auto ? 'AUTO' : `${value}%` });
   } catch {
     // Ignore tabs that closed before the badge update finished.
   }
 }
 
+async function broadcastState(tabId, level, auto) {
+  await Promise.all([
+    browser.tabs.sendMessage(tabId, { type: 'state-changed', level, auto }).catch(() => {}),
+    browser.runtime.sendMessage({ type: 'state-changed', tabId, level, auto }).catch(() => {}),
+  ]);
+}
+
 const ready = browser.storage.session
-  .get([storageKey, corsStorageKey])
+  .get([storageKey, autoStorageKey, corsStorageKey])
   .then((data) => {
     const saved = data[storageKey];
     if (saved && typeof saved === 'object') {
@@ -85,6 +95,17 @@ const ready = browser.storage.session
         const tabId = Number(id);
         if (Number.isInteger(tabId) && isValidLevel(value) && value !== normalLevel) {
           levels.set(tabId, value);
+          corsTabs.add(tabId);
+        }
+      }
+    }
+
+    const savedAutoTabs = data[autoStorageKey];
+    if (Array.isArray(savedAutoTabs)) {
+      for (const id of savedAutoTabs) {
+        const tabId = Number(id);
+        if (Number.isInteger(tabId) && tabId >= 0) {
+          autoTabs.add(tabId);
           corsTabs.add(tabId);
         }
       }
@@ -114,7 +135,7 @@ function handleHeaders(details) {
   // Keep non-CORS and CORS cache entries separate so reloading with crossOrigin hits the network.
   ensureVaryOrigin(headers);
 
-  if (levels.has(details.tabId) || corsTabs.has(details.tabId)) {
+  if (levels.has(details.tabId) || autoTabs.has(details.tabId) || corsTabs.has(details.tabId)) {
     setHeader(headers, 'Access-Control-Allow-Origin', requestOrigin);
     setHeader(headers, 'Access-Control-Allow-Credentials', 'true');
   }
@@ -131,8 +152,9 @@ browser.webRequest.onHeadersReceived.addListener(
 browser.tabs.onRemoved.addListener(async (tabId) => {
   await ready;
   const removedLevel = levels.delete(tabId);
+  const removedAuto = autoTabs.delete(tabId);
   const removedCors = corsTabs.delete(tabId);
-  if (removedLevel || removedCors) await saveState();
+  if (removedLevel || removedAuto || removedCors) await saveState();
 });
 
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -140,24 +162,29 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   if (message.type === 'get-level') {
     const tabId = Number.isInteger(message.tabId) ? message.tabId : sender.tab?.id;
-    if (!Number.isInteger(tabId)) return Promise.resolve({ level: normalLevel });
+    if (!Number.isInteger(tabId)) return Promise.resolve({ level: normalLevel, auto: false });
 
     return ready.then(async () => {
       const level = levels.get(tabId) ?? normalLevel;
+      const auto = autoTabs.has(tabId);
       if (sender.frameId === 0) {
-        if (level !== normalLevel) await updateBadge(tabId, level);
+        if (auto || level !== normalLevel) await updateBadge(tabId, level, auto);
         else if (corsTabs.delete(tabId)) await saveState();
       }
-      return { level };
+      return { level, auto };
     });
   }
 
-  if (message.type === 'set-level') {
+  if (message.type === 'set-state') {
     const tabId = message.tabId;
     const value = message.level;
-    if (!Number.isInteger(tabId) || !isValidLevel(value)) return;
+    const auto = message.auto;
+    if (!Number.isInteger(tabId) || !isValidLevel(value) || typeof auto !== 'boolean') return;
 
     return ready.then(async () => {
+      const previousLevel = levels.get(tabId) ?? normalLevel;
+      const previousAuto = autoTabs.has(tabId);
+
       if (value === normalLevel) {
         levels.delete(tabId);
       } else {
@@ -165,12 +192,20 @@ browser.runtime.onMessage.addListener((message, sender) => {
         corsTabs.add(tabId);
       }
 
+      if (auto) {
+        autoTabs.add(tabId);
+        corsTabs.add(tabId);
+      } else {
+        autoTabs.delete(tabId);
+      }
+
+      const changed = previousLevel !== value || previousAuto !== auto;
       await Promise.all([
         saveState(),
-        updateBadge(tabId, value),
-        browser.tabs.sendMessage(tabId, { type: 'set-level', level: value }).catch(() => {}),
+        updateBadge(tabId, value, auto),
+        changed ? broadcastState(tabId, value, auto) : undefined,
       ]);
-      return { level: value };
+      return { level: value, auto };
     });
   }
 });

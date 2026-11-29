@@ -3,6 +3,14 @@
 
   const normalLevel = 100;
   const maxLevel = 600;
+  const autoTargetDb = -16;
+  const autoNoiseFloorDb = -45;
+  const autoDeadbandDb = 1.5;
+  const autoMinGain = 0.25;
+  const autoMaxGain = maxLevel / normalLevel;
+  const autoAttackSeconds = 0.1;
+  const autoReleaseSeconds = 0.9;
+  const autoSampleMs = 75;
   const mediaEvents = ['playing', 'loadeddata', 'pause', 'ended', 'emptied', 'encrypted'];
   const players = new Set();
   const watchedRoots = new WeakSet();
@@ -13,8 +21,14 @@
   const reloading = new WeakSet();
 
   let level = normalLevel;
+  let auto = false;
   let audioContext;
+  let inputAnalyser;
+  let autoSamples;
   let gain;
+  let limiter;
+  let autoGain = 1;
+  let autoTimer = 0;
   let lastStatusKey = '';
 
   function canRoute(player) {
@@ -234,7 +248,7 @@
     }
 
     try {
-      audioContext.createMediaElementSource(player).connect(gain);
+      audioContext.createMediaElementSource(player).connect(inputAnalyser);
       routed.add(player);
     } catch {
       // Encrypted media and players with an existing source node can reject the connection.
@@ -244,20 +258,106 @@
 
   function startAudio() {
     audioContext = new AudioContext();
+    inputAnalyser = audioContext.createAnalyser();
+    inputAnalyser.fftSize = 2048;
+    autoSamples = new Float32Array(inputAnalyser.fftSize);
+
     gain = audioContext.createGain();
-    gain.gain.value = level / normalLevel;
-    gain.connect(audioContext.destination);
+    gain.gain.value = auto ? autoGain : level / normalLevel;
+
+    limiter = audioContext.createDynamicsCompressor();
+    limiter.threshold.value = -2;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.1;
+
+    inputAnalyser.connect(gain);
+    gain.connect(limiter);
+    limiter.connect(audioContext.destination);
     audioContext.addEventListener('statechange', () => refreshPlayers());
     resumeAudio();
   }
 
   function resumeAudio() {
-    if (level !== normalLevel && audioContext?.state === 'suspended') {
+    if ((auto || level !== normalLevel) && audioContext?.state === 'suspended') {
       audioContext.resume().catch(() => refreshPlayers());
     }
   }
 
+  function applyManualGain() {
+    if (!gain) return;
+    const now = audioContext.currentTime;
+    const value = level / normalLevel;
+    gain.gain.cancelScheduledValues(now);
+    if (value === 0) gain.gain.setValueAtTime(0, now);
+    else gain.gain.setTargetAtTime(value, now, 0.01);
+  }
+
+  function engageAutoGain() {
+    if (!gain) return;
+    autoGain = Math.min(autoMaxGain, Math.max(autoMinGain, gain.gain.value));
+    const now = audioContext.currentTime;
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setTargetAtTime(autoGain, now, 0.01);
+  }
+
+  function hasPlayingRoutedPlayer() {
+    for (const player of players) {
+      if (!routed.has(player)) continue;
+      if (player.paused || player.ended) continue;
+      if (player.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function sampleAutoGain() {
+    if (
+      !auto ||
+      !inputAnalyser ||
+      audioContext?.state !== 'running' ||
+      !hasPlayingRoutedPlayer()
+    ) {
+      syncAutoTimer();
+      return;
+    }
+
+    inputAnalyser.getFloatTimeDomainData(autoSamples);
+    let sum = 0;
+    for (const sample of autoSamples) sum += sample * sample;
+    const rms = Math.sqrt(sum / autoSamples.length);
+    const rmsDb = 20 * Math.log10(rms);
+    if (!Number.isFinite(rmsDb) || rmsDb < autoNoiseFloorDb) return;
+
+    const errorDb = autoTargetDb - (rmsDb + 20 * Math.log10(autoGain));
+    if (Math.abs(errorDb) <= autoDeadbandDb) return;
+
+    const desired = Math.min(
+      autoMaxGain,
+      Math.max(autoMinGain, autoGain * 10 ** (errorDb / 20)),
+    );
+    if (desired === autoGain) return;
+
+    const timeConstant = desired < autoGain ? autoAttackSeconds : autoReleaseSeconds;
+    autoGain = desired;
+    const now = audioContext.currentTime;
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setTargetAtTime(desired, now, timeConstant);
+  }
+
+  function syncAutoTimer() {
+    const shouldRun = auto && audioContext?.state === 'running' && hasPlayingRoutedPlayer();
+    if (shouldRun && !autoTimer) {
+      autoTimer = setInterval(sampleAutoGain, autoSampleMs);
+    } else if (!shouldRun && autoTimer) {
+      clearInterval(autoTimer);
+      autoTimer = 0;
+    }
+  }
+
   function refreshPlayers(forceReport = false) {
+    const active = auto || level !== normalLevel;
     let playing = 0;
     let compatible = 0;
     let restrictedAfterRouting = false;
@@ -278,7 +378,7 @@
 
       playing += 1;
       if (needsCorsReload(player)) {
-        if (level !== normalLevel) enableCors(player);
+        if (active) enableCors(player);
         compatible += 1;
         continue;
       }
@@ -286,14 +386,16 @@
         restrictedAfterRouting ||= routed.has(player);
         continue;
       }
-      if (level !== normalLevel && !routed.has(player)) {
+      if (active && !routed.has(player)) {
         if (!audioContext) startAudio();
         if (audioContext.state === 'running') route(player);
       }
       if (!unavailable.has(player)) compatible += 1;
     }
 
-    const suspended = compatible > 0 && level !== normalLevel && audioContext?.state !== 'running';
+    syncAutoTimer();
+
+    const suspended = compatible > 0 && active && audioContext?.state !== 'running';
     const statusKey = `${playing}:${compatible}:${restrictedAfterRouting}:${suspended}`;
     if (!forceReport && statusKey === lastStatusKey) return;
     lastStatusKey = statusKey;
@@ -353,26 +455,37 @@
     if (elementsChanged) refreshPlayers();
   });
 
-  function applyLevel(value) {
+  function applyState(value, autoValue) {
     if (!Number.isInteger(value) || value < 0 || value > maxLevel) return;
-    if (level === value) return;
+    if (typeof autoValue !== 'boolean') return;
+    if (level === value && auto === autoValue) return;
 
+    const wasAuto = auto;
     level = value;
-    if (level !== normalLevel && !watchedRoots.has(document)) watchRoot(document);
+    auto = autoValue;
 
-    if (gain) {
-      const now = audioContext.currentTime;
-      gain.gain.cancelScheduledValues(now);
-      gain.gain.setTargetAtTime(level / normalLevel, now, 0.01);
+    if ((auto || level !== normalLevel) && !watchedRoots.has(document)) watchRoot(document);
+
+    if (auto) {
+      if (!wasAuto) engageAutoGain();
+    } else {
+      if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = 0;
+      }
+      autoGain = Math.min(autoMaxGain, Math.max(autoMinGain, level / normalLevel));
+      applyManualGain();
     }
+
+    resumeAudio();
     refreshPlayers(true);
   }
 
   browser.runtime.onMessage.addListener((message) => {
     if (!message || typeof message !== 'object') return;
 
-    if (message.type === 'set-level') {
-      applyLevel(message.level);
+    if (message.type === 'state-changed') {
+      applyState(message.level, message.auto);
       return;
     }
 
@@ -397,7 +510,7 @@
       browser.runtime
         .sendMessage({ type: 'get-level' })
         .then((response) => {
-          if (response) applyLevel(response.level);
+          if (response) applyState(response.level, response.auto);
         })
         .catch(() => {});
     }
@@ -406,7 +519,7 @@
   browser.runtime
     .sendMessage({ type: 'get-level' })
     .then((response) => {
-      if (response) applyLevel(response.level);
+      if (response) applyState(response.level, response.auto);
     })
     .catch(() => {});
 })();

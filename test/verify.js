@@ -137,26 +137,46 @@ class FakeMediaElement extends FakeEventTarget {
 class FakeTimers {
   constructor() {
     this.nextId = 1;
-    this.timers = new Map();
+    this.timeouts = new Map();
+    this.intervals = new Map();
   }
 
   setTimeout(callback) {
     const id = this.nextId;
     this.nextId += 1;
-    this.timers.set(id, callback);
+    this.timeouts.set(id, callback);
     return id;
   }
 
   clearTimeout(id) {
-    this.timers.delete(id);
+    this.timeouts.delete(id);
+  }
+
+  setInterval(callback) {
+    const id = this.nextId;
+    this.nextId += 1;
+    this.intervals.set(id, callback);
+    return id;
+  }
+
+  clearInterval(id) {
+    this.intervals.delete(id);
   }
 
   runAll() {
-    while (this.timers.size) {
-      const [id, callback] = this.timers.entries().next().value;
-      this.timers.delete(id);
+    while (this.timeouts.size) {
+      const [id, callback] = this.timeouts.entries().next().value;
+      this.timeouts.delete(id);
       callback();
     }
+  }
+
+  tick() {
+    for (const callback of [...this.intervals.values()]) callback();
+  }
+
+  intervalCount() {
+    return this.intervals.size;
   }
 }
 
@@ -166,7 +186,124 @@ class FakeMutationObserver {
   disconnect() {}
 }
 
-function loadContent() {
+class FakeAudioParam {
+  constructor(value) {
+    this.value = value;
+    this.events = [];
+  }
+
+  setValueAtTime(value, time) {
+    this.value = value;
+    this.events.push({ type: 'setValueAtTime', value, time });
+  }
+
+  setTargetAtTime(value, time, constant) {
+    this.value = value;
+    this.events.push({ type: 'setTargetAtTime', value, time, constant });
+  }
+
+  cancelScheduledValues(time) {
+    this.events.push({ type: 'cancelScheduledValues', time });
+  }
+}
+
+class FakeAudioNode {
+  constructor(context, type) {
+    this.context = context;
+    this.type = type;
+    this.connections = [];
+  }
+
+  connect(node) {
+    this.connections.push(node);
+    return node;
+  }
+}
+
+class FakeAnalyserNode extends FakeAudioNode {
+  constructor(context) {
+    super(context, 'analyser');
+    this.fftSize = 2048;
+    this.samples = new Float32Array(0);
+  }
+
+  getFloatTimeDomainData(array) {
+    array.fill(0);
+    array.set(this.samples.subarray(0, array.length));
+  }
+}
+
+class FakeGainNode extends FakeAudioNode {
+  constructor(context) {
+    super(context, 'gain');
+    this.gain = new FakeAudioParam(1);
+  }
+}
+
+class FakeCompressorNode extends FakeAudioNode {
+  constructor(context) {
+    super(context, 'compressor');
+    this.threshold = new FakeAudioParam(-24);
+    this.knee = new FakeAudioParam(30);
+    this.ratio = new FakeAudioParam(12);
+    this.attack = new FakeAudioParam(0.003);
+    this.release = new FakeAudioParam(0.25);
+  }
+}
+
+class FakeAudioContext extends FakeEventTarget {
+  constructor() {
+    super();
+    this.state = 'running';
+    this.currentTime = 0;
+    this.destination = new FakeAudioNode(this, 'destination');
+    this.nodes = [];
+  }
+
+  createAnalyser() {
+    const node = new FakeAnalyserNode(this);
+    this.nodes.push(node);
+    return node;
+  }
+
+  createGain() {
+    const node = new FakeGainNode(this);
+    this.nodes.push(node);
+    return node;
+  }
+
+  createDynamicsCompressor() {
+    const node = new FakeCompressorNode(this);
+    this.nodes.push(node);
+    return node;
+  }
+
+  createMediaElementSource(player) {
+    const node = new FakeAudioNode(this, 'source');
+    node.player = player;
+    this.nodes.push(node);
+    return node;
+  }
+
+  resume() {
+    this.state = 'running';
+    this.dispatchEvent({ type: 'statechange', bubbles: false });
+    return Promise.resolve();
+  }
+}
+
+function setAnalyserDb(analyser, db) {
+  const amplitude = 10 ** (db / 20);
+  const samples = new Float32Array(analyser.fftSize);
+  samples.fill(amplitude);
+  analyser.samples = samples;
+}
+
+function lastTargetEvent(gain) {
+  return gain.gain.events.filter((event) => event.type === 'setTargetAtTime').at(-1);
+}
+
+function loadContent(state = { level: 100, auto: false }) {
   const timers = new FakeTimers();
   const document = Object.assign(new FakeEventTarget(), {
     querySelectorAll: () => [],
@@ -179,16 +316,19 @@ function loadContent() {
     MediaStream: class MediaStream {},
     Element: class Element {},
     MutationObserver: FakeMutationObserver,
+    AudioContext: FakeAudioContext,
     document,
     window,
     location: { origin: 'https://site.example' },
     setTimeout: timers.setTimeout.bind(timers),
     clearTimeout: timers.clearTimeout.bind(timers),
+    setInterval: timers.setInterval.bind(timers),
+    clearInterval: timers.clearInterval.bind(timers),
     browser: {
       runtime: {
         onMessage: { addListener() {} },
         sendMessage() {
-          return Promise.resolve({ level: 100 });
+          return Promise.resolve({ ...state });
         },
       },
     },
@@ -200,23 +340,231 @@ function loadContent() {
     .readFileSync(path.join(root, 'content.js'), 'utf8')
     .replace(
       /\}\)\(\);\s*$/,
-      'globalThis.__content = { enableCors, refreshPlayers, players, reloading, unavailable };\n})();\n',
+      () =>
+        [
+          'globalThis.__content = {',
+          '  enableCors, refreshPlayers, players, reloading, unavailable, routed,',
+          '  applyState, route, startAudio, sampleAutoGain, syncAutoTimer,',
+          '  get auto() { return auto; },',
+          '  get autoGain() { return autoGain; },',
+          '  get autoTimer() { return autoTimer; },',
+          '  get audioContext() { return audioContext; },',
+          '  get inputAnalyser() { return inputAnalyser; },',
+          '  get gain() { return gain; },',
+          '  get limiter() { return limiter; },',
+          '  get level() { return level; },',
+          '};',
+          '})();',
+          '',
+        ].join('\n'),
     );
   vm.runInContext(source, context, { filename: 'content.js' });
 
   return { content: context.__content, timers };
 }
 
+function addPlayingPlayer(content, url = 'https://site.example/video.mp4', options = {}) {
+  const player = new FakeMediaElement(url, {
+    time: options.time ?? 10,
+    duration: options.duration ?? 60,
+    paused: false,
+    ...options,
+  });
+  content.players.add(player);
+  return player;
+}
+
 function mediaEvent(player, type) {
   player.dispatchEvent({ type, bubbles: false });
 }
 
-const contentTests = [];
-function contentTest(name, callback) {
-  contentTests.push({ name, callback });
+const tests = [];
+function test(name, callback) {
+  tests.push({ name, callback });
 }
 
-contentTest('restores a delayed seekable range after loadeddata', () => {
+test('content routes through a pre-gain analyser and a post-gain limiter', () => {
+  const { content } = loadContent();
+  const player = addPlayingPlayer(content);
+
+  content.applyState(100, true);
+
+  const context = content.audioContext;
+  const source = context.nodes.find((node) => node.type === 'source');
+  const analyser = content.inputAnalyser;
+  const gain = content.gain;
+  const limiter = content.limiter;
+
+  assert.equal(source.player, player);
+  assert.deepEqual(source.connections, [analyser]);
+  assert.deepEqual(analyser.connections, [gain]);
+  assert.deepEqual(gain.connections, [limiter]);
+  assert.deepEqual(limiter.connections, [context.destination]);
+  assert.equal(context.nodes.filter((node) => node.type === 'compressor').length, 1);
+  assert.ok(limiter.threshold.value >= -3 && limiter.threshold.value <= -1.5);
+  assert.ok(limiter.ratio.value >= 10);
+  assert.ok(limiter.attack.value > 0 && limiter.attack.value <= 0.005);
+  assert.equal(content.routed.has(player), true);
+  assert.notEqual(content.autoTimer, 0);
+});
+
+test('content auto gain boosts quiet audio, attenuates loud audio, and caps at 600%', () => {
+  const { content } = loadContent();
+  const player = addPlayingPlayer(content);
+  content.applyState(100, true);
+  assert.ok(content.autoTimer);
+  assert.equal(player.paused, false);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleAutoGain();
+  assert.equal(content.autoGain, 6);
+  assert.equal(content.gain.gain.value, 6);
+  assert.equal(lastTargetEvent(content.gain).constant, 0.9);
+
+  setAnalyserDb(content.inputAnalyser, -3);
+  content.sampleAutoGain();
+  assert.equal(content.autoGain, 0.25);
+  assert.equal(content.gain.gain.value, 0.25);
+  assert.equal(lastTargetEvent(content.gain).constant, 0.1);
+
+  setAnalyserDb(content.inputAnalyser, -35);
+  content.sampleAutoGain();
+  assert.ok(content.autoGain > 0.25 && content.autoGain <= 6);
+  assert.equal(lastTargetEvent(content.gain).constant, 0.9);
+
+  for (let db = -44; db < -20; db += 1) {
+    setAnalyserDb(content.inputAnalyser, db);
+    content.sampleAutoGain();
+    assert.ok(content.autoGain <= 6);
+  }
+});
+
+test('content auto gate holds through silence and the deadband avoids jitter', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(100, true);
+
+  const gain = content.gain;
+  setAnalyserDb(content.inputAnalyser, -60);
+  content.sampleAutoGain();
+  assert.equal(content.autoGain, 1);
+  assert.equal(gain.gain.value, 1);
+
+  const eventCount = gain.gain.events.length;
+  setAnalyserDb(content.inputAnalyser, -16);
+  content.sampleAutoGain();
+  assert.equal(content.autoGain, 1);
+  assert.equal(gain.gain.events.length, eventCount);
+});
+
+test('content auto polling runs only while playing and Auto is on', () => {
+  const { content, timers } = loadContent();
+  const player = addPlayingPlayer(content);
+
+  content.applyState(100, true);
+  assert.notEqual(content.autoTimer, 0);
+  assert.equal(timers.intervalCount(), 1);
+
+  player.paused = true;
+  content.refreshPlayers(true);
+  assert.equal(content.autoTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+
+  player.paused = false;
+  content.refreshPlayers(true);
+  assert.notEqual(content.autoTimer, 0);
+  assert.equal(timers.intervalCount(), 1);
+
+  content.audioContext.state = 'suspended';
+  content.refreshPlayers(true);
+  assert.equal(content.autoTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+
+  content.audioContext.state = 'running';
+  content.refreshPlayers(true);
+  assert.notEqual(content.autoTimer, 0);
+
+  content.applyState(100, false);
+  assert.equal(content.autoTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+});
+
+test('content restores manual gain, including strict silence at 0%', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(100, true);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleAutoGain();
+  assert.equal(content.gain.gain.value, 6);
+
+  content.applyState(100, false);
+  assert.equal(content.auto, false);
+  assert.equal(content.gain.gain.value, 1);
+  assert.equal(lastTargetEvent(content.gain).constant, 0.01);
+
+  content.applyState(0, false);
+  assert.equal(content.gain.gain.value, 0);
+  assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
+
+  content.applyState(250, false);
+  assert.equal(content.gain.gain.value, 2.5);
+
+  content.applyState(0, false);
+  assert.equal(content.gain.gain.value, 0);
+  content.applyState(0, true);
+  assert.equal(content.gain.gain.value, 0.25);
+  content.applyState(0, false);
+  assert.equal(content.gain.gain.value, 0);
+});
+
+test('content mode switches never reload a routed player or reset currentTime', () => {
+  const { content } = loadContent();
+  const player = addPlayingPlayer(content, 'https://site.example/video.mp4', { time: 42 });
+
+  content.applyState(100, true);
+  assert.equal(content.routed.has(player), true);
+  assert.equal(player.loadCalls, 0);
+  assert.equal(player.currentTime, 42);
+
+  content.applyState(100, false);
+  content.applyState(100, true);
+  content.applyState(250, true);
+  content.applyState(250, false);
+  content.applyState(100, true);
+
+  assert.equal(player.loadCalls, 0);
+  assert.equal(player.currentTime, 42);
+  assert.equal(player.playCalls, 0);
+});
+
+test('content enables CORS for Auto once and later mode switches do not reload', () => {
+  const { content, timers } = loadContent();
+  const player = addPlayingPlayer(content, 'https://cdn.example/video.mp4', { time: 30 });
+  player.seekable = new FakeTimeRanges();
+
+  content.applyState(100, true);
+  assert.equal(player.loadCalls, 1);
+  assert.equal(player.crossOrigin, 'use-credentials');
+  assert.equal(content.reloading.has(player), true);
+
+  player.readyState = 2;
+  player.seekable = new FakeTimeRanges([[0, 60]]);
+  mediaEvent(player, 'loadedmetadata');
+  assert.equal(player.currentTime, 30);
+  assert.equal(content.reloading.has(player), false);
+  assert.equal(content.routed.has(player), true);
+
+  content.applyState(100, false);
+  content.applyState(100, true);
+  content.applyState(0, false);
+
+  assert.equal(player.loadCalls, 1);
+  assert.equal(player.currentTime, 30);
+  timers.runAll();
+});
+
+test('restores a delayed seekable range after loadeddata', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/video.mp4', {
     time: 30,
@@ -254,7 +602,7 @@ contentTest('restores a delayed seekable range after loadeddata', () => {
   assert.equal(player.getAttribute('preload'), 'none');
 });
 
-contentTest('retries once when a site script resets currentTime on canplay', () => {
+test('retries once when a site script resets currentTime on canplay', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/video.mp4', {
     time: 45,
@@ -281,7 +629,7 @@ contentTest('retries once when a site script resets currentTime on canplay', () 
   assert.equal(content.reloading.has(player), false);
 });
 
-contentTest('pauses a previously paused autoplay player', () => {
+test('pauses a previously paused autoplay player', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/video.mp4', {
     time: 20,
@@ -303,7 +651,7 @@ contentTest('pauses a previously paused autoplay player', () => {
   timers.runAll();
 });
 
-contentTest('rolls back on a capture-phase source error', () => {
+test('rolls back on a capture-phase source error', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/video.mp4', {
     time: 25,
@@ -334,7 +682,7 @@ contentTest('rolls back on a capture-phase source error', () => {
   assert.equal(content.reloading.has(player), false);
 });
 
-contentTest('aborts restoration when the source changes mid-reload', () => {
+test('aborts restoration when the source changes mid-reload', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/video.mp4', {
     time: 30,
@@ -358,7 +706,7 @@ contentTest('aborts restoration when the source changes mid-reload', () => {
   timers.runAll();
 });
 
-contentTest('clamps a saved position into a narrower seekable range on canplay', () => {
+test('clamps a saved position into a narrower seekable range on canplay', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/video.mp4', {
     time: 2,
@@ -381,7 +729,7 @@ contentTest('clamps a saved position into a narrower seekable range on canplay',
   timers.runAll();
 });
 
-contentTest('skips seeking on live streams with an unbounded duration', () => {
+test('skips seeking on live streams with an unbounded duration', () => {
   const { content, timers } = loadContent();
   const player = new FakeMediaElement('https://cdn.example/live.m3u8', {
     time: 90,
@@ -401,6 +749,15 @@ contentTest('skips seeking on live streams with an unbounded duration', () => {
 function loadBackground(initialStorage = {}) {
   const storage = structuredClone(initialStorage);
   const listeners = {};
+  const badges = new Map();
+  const tabMessages = [];
+  const runtimeMessages = [];
+
+  function badge(tabId) {
+    if (!badges.has(tabId)) badges.set(tabId, {});
+    return badges.get(tabId);
+  }
+
   const context = vm.createContext({
     URL,
     console,
@@ -420,9 +777,15 @@ function loadBackground(initialStorage = {}) {
         },
       },
       action: {
-        async setBadgeText() {},
-        async setBadgeBackgroundColor() {},
-        async setBadgeTextColor() {},
+        async setBadgeText({ tabId, text }) {
+          badge(tabId).text = text;
+        },
+        async setBadgeBackgroundColor({ tabId, color }) {
+          badge(tabId).background = color;
+        },
+        async setBadgeTextColor({ tabId, color }) {
+          badge(tabId).color = color;
+        },
       },
       tabs: {
         onRemoved: {
@@ -430,13 +793,18 @@ function loadBackground(initialStorage = {}) {
             listeners.tabRemoved = listener;
           },
         },
-        async sendMessage() {},
+        async sendMessage(tabId, message) {
+          tabMessages.push({ tabId, message: { ...message } });
+        },
       },
       runtime: {
         onMessage: {
           addListener(listener) {
             listeners.message = listener;
           },
+        },
+        async sendMessage(message) {
+          runtimeMessages.push({ ...message });
         },
       },
       webRequest: {
@@ -453,7 +821,7 @@ function loadBackground(initialStorage = {}) {
     filename: 'background.js',
   });
 
-  return { storage, listeners };
+  return { storage, listeners, badges, tabMessages, runtimeMessages };
 }
 
 async function settle() {
@@ -472,91 +840,415 @@ async function headerValues(listeners, tabId) {
   return values;
 }
 
-async function verifyBackground() {
+async function getState(listeners, tabId, sender = {}) {
+  const response = await listeners.message({ type: 'get-level', tabId }, sender);
+  return { ...response };
+}
+
+test('background persists and hydrates Auto state with retained CORS', async () => {
+  const { storage, listeners, badges } = loadBackground();
+  await settle();
+
+  await listeners.message({ type: 'set-state', tabId: 5, level: 100, auto: true }, {});
+  assert.deepEqual(storage.tabLevels, {});
+  assert.deepEqual(storage.autoTabs, [5]);
+  assert.deepEqual(storage.corsTabs, [5]);
+  assert.equal(badges.get(5).text, 'AUTO');
+  assert.equal(badges.get(5).background, '#2456a3');
+
+  let state = await getState(listeners, 5);
+  assert.deepEqual(state, { level: 100, auto: true });
+
+  await listeners.message({ type: 'get-level' }, { tab: { id: 5 }, frameId: 0 });
+  assert.deepEqual(storage.corsTabs, [5]);
+  assert.equal(badges.get(5).text, 'AUTO');
+  let headers = await headerValues(listeners, 5);
+  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
+
+  await listeners.message({ type: 'set-state', tabId: 5, level: 100, auto: false }, {});
+  assert.deepEqual(storage.autoTabs, []);
+  assert.deepEqual(storage.corsTabs, [5]);
+  assert.equal(badges.get(5).text, '');
+  headers = await headerValues(listeners, 5);
+  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
+
+  await listeners.message({ type: 'get-level' }, { tab: { id: 5 }, frameId: 0 });
+  assert.deepEqual(storage.corsTabs, []);
+  headers = await headerValues(listeners, 5);
+  assert.equal(headers['access-control-allow-origin'], undefined);
+
+  const restored = loadBackground({ tabLevels: {}, autoTabs: [7], corsTabs: [7] });
+  await settle();
+  state = await getState(restored.listeners, 7);
+  assert.deepEqual(state, { level: 100, auto: true });
+  headers = await headerValues(restored.listeners, 7);
+  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
+  await restored.listeners.message({ type: 'get-level' }, { tab: { id: 7 }, frameId: 0 });
+  assert.deepEqual(restored.storage.corsTabs, [7]);
+
+  const autoOnly = loadBackground({ tabLevels: {}, autoTabs: [8], corsTabs: [] });
+  await settle();
+  headers = await headerValues(autoOnly.listeners, 8);
+  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
+});
+
+test('background keeps manual level while Auto is on and broadcasts changes', async () => {
+  const { storage, listeners, badges, tabMessages, runtimeMessages } = loadBackground();
+  await settle();
+
+  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: false }, {});
+  assert.equal(storage.tabLevels['9'], 250);
+  assert.equal(badges.get(9).text, '250%');
+
+  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: true }, {});
+  assert.equal(storage.tabLevels['9'], 250);
+  assert.deepEqual(storage.autoTabs, [9]);
+  assert.equal(badges.get(9).text, 'AUTO');
+  assert.deepEqual(tabMessages.at(-1), {
+    tabId: 9,
+    message: { type: 'state-changed', level: 250, auto: true },
+  });
+  assert.deepEqual(runtimeMessages.at(-1), {
+    type: 'state-changed',
+    tabId: 9,
+    level: 250,
+    auto: true,
+  });
+
+  const broadcastCount = runtimeMessages.length;
+  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: true }, {});
+  assert.equal(runtimeMessages.length, broadcastCount);
+
+  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: false }, {});
+  assert.deepEqual(storage.autoTabs, []);
+  assert.equal(storage.tabLevels['9'], 250);
+  assert.equal(badges.get(9).text, '250%');
+
+  await listeners.message({ type: 'set-state', tabId: 9, level: 0, auto: false }, {});
+  assert.equal(storage.tabLevels['9'], 0);
+  assert.equal(badges.get(9).text, '0%');
+  assert.deepEqual(await getState(listeners, 9), { level: 0, auto: false });
+
+  await listeners.message({ type: 'set-state', tabId: 9, level: 100, auto: false }, {});
+  assert.deepEqual(storage.tabLevels, {});
+  assert.equal(badges.get(9).text, '');
+});
+
+test('background removes level, Auto, and CORS state when a tab closes', async () => {
   const { storage, listeners } = loadBackground();
   await settle();
 
-  let headers = await headerValues(listeners, 5);
-  assert.equal(headers['access-control-allow-origin'], undefined);
+  await listeners.message({ type: 'set-state', tabId: 10, level: 300, auto: true }, {});
+  assert.equal(storage.tabLevels['10'], 300);
+  assert.deepEqual(storage.autoTabs, [10]);
+  assert.deepEqual(storage.corsTabs, [10]);
 
-  await listeners.message({ type: 'set-level', tabId: 5, level: 200 }, {});
-  assert.equal(storage.tabLevels['5'], 200);
-  assert.deepEqual(storage.corsTabs, [5]);
-  headers = await headerValues(listeners, 5);
-  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
-
-  await listeners.message({ type: 'set-level', tabId: 5, level: 100 }, {});
-  assert.equal(storage.tabLevels['5'], undefined);
-  assert.deepEqual(storage.corsTabs, [5]);
-  headers = await headerValues(listeners, 5);
-  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
-  assert.equal(headers['access-control-allow-credentials'], 'true');
-
-  await listeners.message({ type: 'get-level' }, { tab: { id: 5 }, frameId: 1 });
-  assert.deepEqual(storage.corsTabs, [5]);
-  headers = await headerValues(listeners, 5);
-  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
-
-  await listeners.message({ type: 'get-level', tabId: 5 }, { tab: { id: 5 }, frameId: 0 });
+  await listeners.tabRemoved(10);
+  assert.deepEqual(storage.tabLevels, {});
+  assert.deepEqual(storage.autoTabs, []);
   assert.deepEqual(storage.corsTabs, []);
-  headers = await headerValues(listeners, 5);
+  assert.deepEqual(await getState(listeners, 10), { level: 100, auto: false });
+  const headers = await headerValues(listeners, 10);
   assert.equal(headers['access-control-allow-origin'], undefined);
+});
 
-  await listeners.message({ type: 'set-level', tabId: 6, level: 300 }, {});
-  assert.deepEqual(storage.corsTabs, [6]);
-  await listeners.tabRemoved(6);
-  assert.equal(storage.tabLevels['6'], undefined);
-  assert.deepEqual(storage.corsTabs, []);
-  headers = await headerValues(listeners, 6);
-  assert.equal(headers['access-control-allow-origin'], undefined);
+class FakeElement extends FakeEventTarget {
+  constructor(id, tag = 'div') {
+    super();
+    this.id = id;
+    this.tagName = tag.toUpperCase();
+    this.disabled = false;
+    this.textContent = '';
+    this.value = '';
+    this.attributes = new Map();
+    this.focused = false;
+  }
 
-  const restored = loadBackground({
-    tabLevels: { 7: 250 },
-    corsTabs: [7],
-  });
-  await settle();
-  headers = await headerValues(restored.listeners, 7);
-  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
 
-  const resetRestored = loadBackground({
-    tabLevels: {},
-    corsTabs: [8],
-  });
-  await settle();
-  headers = await headerValues(resetRestored.listeners, 8);
-  assert.equal(headers['access-control-allow-origin'], 'https://site.example');
-  await resetRestored.listeners.message({ type: 'get-level' }, { tab: { id: 8 }, frameId: 0 });
-  headers = await headerValues(resetRestored.listeners, 8);
-  assert.equal(headers['access-control-allow-origin'], undefined);
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  focus() {
+    this.focused = true;
+  }
+
+  emit(type) {
+    this.dispatchEvent({ type, bubbles: false });
+  }
 }
+
+class FakeInput extends FakeElement {
+  constructor(id) {
+    super(id, 'input');
+    this._value = '100';
+  }
+
+  get value() {
+    return this._value;
+  }
+
+  set value(value) {
+    this._value = String(value);
+  }
+
+  get valueAsNumber() {
+    return Number(this._value);
+  }
+}
+
+function loadPopup({ tab = { id: 1, windowId: 1 }, state = { level: 100, auto: false }, restricted = false } = {}) {
+  const elements = {
+    level: new FakeInput('level'),
+    auto: new FakeElement('auto', 'button'),
+    value: new FakeElement('value', 'output'),
+    reset: new FakeElement('reset', 'button'),
+    status: new FakeElement('status', 'span'),
+  };
+  elements.reset.disabled = true;
+
+  const listeners = {};
+  const sent = [];
+  const tabMessages = [];
+  let currentState = { level: state.level, auto: state.auto };
+  let restrictedPage = restricted;
+
+  const document = {
+    getElementById(id) {
+      return elements[id];
+    },
+  };
+
+  const context = vm.createContext({
+    document,
+    console,
+    browser: {
+      runtime: {
+        onMessage: {
+          addListener(listener) {
+            listeners.runtimeMessage = listener;
+          },
+        },
+        async sendMessage(message) {
+          sent.push({ ...message });
+          if (message.type === 'get-level') return { ...currentState };
+          if (message.type === 'set-state') {
+            currentState = { level: message.level, auto: message.auto };
+            return { ...currentState };
+          }
+          return undefined;
+        },
+      },
+      tabs: {
+        async query() {
+          return tab ? [{ ...tab }] : [];
+        },
+        async sendMessage(tabId, message) {
+          tabMessages.push({ tabId, message: { ...message } });
+          if (restrictedPage) throw new Error('restricted');
+          return { ok: true };
+        },
+        onActivated: {
+          addListener(listener) {
+            listeners.activated = listener;
+          },
+        },
+        onUpdated: {
+          addListener(listener) {
+            listeners.updated = listener;
+          },
+        },
+      },
+    },
+  });
+
+  vm.runInContext(fs.readFileSync(path.join(root, 'popup.js'), 'utf8'), context, {
+    filename: 'popup.js',
+  });
+
+  return {
+    elements,
+    listeners,
+    sent,
+    tabMessages,
+    setState(level, auto) {
+      currentState = { level, auto };
+    },
+    setRestricted(value) {
+      restrictedPage = value;
+    },
+    getState() {
+      return { ...currentState };
+    },
+  };
+}
+
+async function loadPopupReady(options) {
+  const popup = loadPopup(options);
+  await settle();
+  await settle();
+  return popup;
+}
+
+test('popup renders Auto, preserves the manual value, and re-enables the slider when off', async () => {
+  const popup = await loadPopupReady({ state: { level: 250, auto: true } });
+  const { elements, sent } = popup;
+
+  assert.equal(elements.level.value, '250');
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.value.value, 'Auto');
+  assert.equal(elements.auto.getAttribute('aria-pressed'), 'true');
+  assert.equal(elements.auto.disabled, false);
+  assert.equal(elements.reset.disabled, false);
+
+  elements.auto.emit('click');
+  await settle();
+
+  const setState = sent.filter((message) => message.type === 'set-state').at(-1);
+  assert.deepEqual({ level: setState.level, auto: setState.auto }, { level: 250, auto: false });
+  assert.equal(elements.level.value, '250');
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.value.value, '250%');
+  assert.equal(elements.auto.getAttribute('aria-pressed'), 'false');
+  assert.equal(elements.reset.disabled, false);
+});
+
+test('popup Reset turns Auto off and returns the manual level to 100%', async () => {
+  const popup = await loadPopupReady({ state: { level: 100, auto: true } });
+  const { elements, sent } = popup;
+
+  assert.equal(elements.reset.disabled, false);
+  elements.reset.emit('click');
+  await settle();
+
+  const setState = sent.filter((message) => message.type === 'set-state').at(-1);
+  assert.deepEqual({ level: setState.level, auto: setState.auto }, { level: 100, auto: false });
+  assert.equal(elements.auto.getAttribute('aria-pressed'), 'false');
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.level.value, '100');
+  assert.equal(elements.value.value, '100%');
+  assert.equal(elements.reset.disabled, true);
+
+  const manual = await loadPopupReady({ state: { level: 50, auto: false } });
+  assert.equal(manual.elements.reset.disabled, false);
+});
+
+test('popup disables Auto, slider, and Reset on restricted pages', async () => {
+  const popup = await loadPopupReady({
+    state: { level: 300, auto: true },
+    restricted: true,
+  });
+  const { elements } = popup;
+
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.auto.disabled, true);
+  assert.equal(elements.reset.disabled, true);
+  assert.equal(elements.status.textContent, 'Unavailable on this page.');
+});
+
+test('popup syncs Auto and level from cross-view broadcasts', async () => {
+  const popup = await loadPopupReady({ state: { level: 100, auto: false } });
+  const { elements, listeners } = popup;
+
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.value.value, '100%');
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 300, auto: true },
+    {},
+  );
+  assert.equal(elements.level.value, '300');
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.value.value, 'Auto');
+  assert.equal(elements.auto.getAttribute('aria-pressed'), 'true');
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 99, level: 50, auto: false },
+    {},
+  );
+  assert.equal(elements.level.value, '300');
+  assert.equal(elements.value.value, 'Auto');
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 300, auto: false },
+    {},
+  );
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.value.value, '300%');
+  assert.equal(elements.auto.getAttribute('aria-pressed'), 'false');
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      restrictedAfterRouting: false,
+      suspended: true,
+    },
+    { tab: { id: 1 }, frameId: 0 },
+  );
+  assert.equal(elements.status.textContent, 'Click the player to enable audio processing.');
+});
+
+test('popup re-syncs state on tab switches and reloads', async () => {
+  const popup = await loadPopupReady({ state: { level: 100, auto: false } });
+  const { elements, listeners, sent, tabMessages } = popup;
+
+  popup.setState(75, false);
+  listeners.activated({ tabId: 2, windowId: 1 });
+  await settle();
+  await settle();
+
+  assert.equal(elements.level.value, '75');
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.value.value, '75%');
+  assert.ok(sent.some((message) => message.type === 'get-level' && message.tabId === 2));
+  assert.ok(tabMessages.some((entry) => entry.tabId === 2 && entry.message.type === 'query-status'));
+
+  popup.setState(75, true);
+  listeners.updated(2, { status: 'complete' });
+  await settle();
+  await settle();
+
+  assert.equal(elements.level.value, '75');
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.value.value, 'Auto');
+  assert.equal(elements.auto.getAttribute('aria-pressed'), 'true');
+
+  popup.setState(75, false);
+  listeners.updated(2, { status: 'loading' });
+  await settle();
+  await settle();
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.value.value, '75%');
+
+  const getLevelCount = sent.filter((message) => message.type === 'get-level').length;
+  listeners.activated({ tabId: 3, windowId: 2 });
+  await settle();
+  assert.equal(sent.filter((message) => message.type === 'get-level').length, getLevelCount);
+});
 
 async function main() {
   let failed = 0;
-  for (const test of contentTests) {
+  for (const entry of tests) {
     try {
-      test.callback();
-      console.log(`ok - ${test.name}`);
+      await entry.callback();
+      console.log(`ok - ${entry.name}`);
     } catch (error) {
       failed += 1;
-      console.error(`not ok - ${test.name}`);
+      console.error(`not ok - ${entry.name}`);
       console.error(error);
     }
-  }
-
-  try {
-    await verifyBackground();
-    console.log('ok - background keeps CORS headers after Reset until fresh navigation');
-  } catch (error) {
-    failed += 1;
-    console.error('not ok - background keeps CORS headers after Reset until fresh navigation');
-    console.error(error);
   }
 
   if (failed) {
     console.error(`${failed} test(s) failed`);
     process.exitCode = 1;
   } else {
-    console.log(`${contentTests.length + 1} tests passed`);
+    console.log(`${tests.length} tests passed`);
   }
 }
 
