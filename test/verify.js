@@ -344,13 +344,14 @@ function loadContent(state = { level: 100, auto: false }) {
         [
           'globalThis.__content = {',
           '  enableCors, refreshPlayers, players, reloading, unavailable, routed,',
-          '  applyState, route, startAudio, sampleAutoGain, syncAutoTimer,',
+          '  applyState, route, startAudio, sampleLoudness, syncLoudnessTimer,',
           '  get auto() { return auto; },',
-          '  get autoGain() { return autoGain; },',
-          '  get autoTimer() { return autoTimer; },',
+          '  get normalizerGain() { return normalizerGain; },',
+          '  get loudnessTimer() { return loudnessTimer; },',
           '  get audioContext() { return audioContext; },',
           '  get inputAnalyser() { return inputAnalyser; },',
           '  get gain() { return gain; },',
+          '  get normalizer() { return normalizer; },',
           '  get limiter() { return limiter; },',
           '  get level() { return level; },',
           '};',
@@ -378,12 +379,26 @@ function mediaEvent(player, type) {
   player.dispatchEvent({ type, bubbles: false });
 }
 
+function manualMeasurement(levelValue, inputDb) {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(levelValue, false);
+  setAnalyserDb(content.inputAnalyser, inputDb);
+  content.sampleLoudness();
+  const effective = content.gain.gain.value * content.normalizer.gain.value;
+  return {
+    content,
+    effective,
+    outputDb: inputDb + 20 * Math.log10(effective),
+  };
+}
+
 const tests = [];
 function test(name, callback) {
   tests.push({ name, callback });
 }
 
-test('content routes through a pre-gain analyser and a post-gain limiter', () => {
+test('content routes through a pre-gain analyser, normalizer, and post-gain limiter', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content);
 
@@ -393,49 +408,54 @@ test('content routes through a pre-gain analyser and a post-gain limiter', () =>
   const source = context.nodes.find((node) => node.type === 'source');
   const analyser = content.inputAnalyser;
   const gain = content.gain;
+  const normalizer = content.normalizer;
   const limiter = content.limiter;
 
   assert.equal(source.player, player);
   assert.deepEqual(source.connections, [analyser]);
   assert.deepEqual(analyser.connections, [gain]);
-  assert.deepEqual(gain.connections, [limiter]);
+  assert.deepEqual(gain.connections, [normalizer]);
+  assert.deepEqual(normalizer.connections, [limiter]);
   assert.deepEqual(limiter.connections, [context.destination]);
+  assert.equal(context.nodes.filter((node) => node.type === 'analyser').length, 1);
   assert.equal(context.nodes.filter((node) => node.type === 'compressor').length, 1);
   assert.ok(limiter.threshold.value >= -3 && limiter.threshold.value <= -1.5);
   assert.ok(limiter.ratio.value >= 10);
   assert.ok(limiter.attack.value > 0 && limiter.attack.value <= 0.005);
   assert.equal(content.routed.has(player), true);
-  assert.notEqual(content.autoTimer, 0);
+  assert.notEqual(content.loudnessTimer, 0);
 });
 
 test('content auto gain boosts quiet audio, attenuates loud audio, and caps at 600%', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content);
   content.applyState(100, true);
-  assert.ok(content.autoTimer);
+  assert.ok(content.loudnessTimer);
   assert.equal(player.paused, false);
 
   setAnalyserDb(content.inputAnalyser, -40);
-  content.sampleAutoGain();
-  assert.equal(content.autoGain, 6);
-  assert.equal(content.gain.gain.value, 6);
-  assert.equal(lastTargetEvent(content.gain).constant, 0.9);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 6);
+  assert.equal(content.normalizer.gain.value, 6);
+  assert.equal(content.gain.gain.value, 1);
+  assert.equal(content.gain.gain.events.length, 0);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.9);
 
   setAnalyserDb(content.inputAnalyser, -3);
-  content.sampleAutoGain();
-  assert.equal(content.autoGain, 0.25);
-  assert.equal(content.gain.gain.value, 0.25);
-  assert.equal(lastTargetEvent(content.gain).constant, 0.1);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 0.25);
+  assert.equal(content.normalizer.gain.value, 0.25);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.1);
 
   setAnalyserDb(content.inputAnalyser, -35);
-  content.sampleAutoGain();
-  assert.ok(content.autoGain > 0.25 && content.autoGain <= 6);
-  assert.equal(lastTargetEvent(content.gain).constant, 0.9);
+  content.sampleLoudness();
+  assert.ok(content.normalizerGain > 0.25 && content.normalizerGain <= 6);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.9);
 
   for (let db = -44; db < -20; db += 1) {
     setAnalyserDb(content.inputAnalyser, db);
-    content.sampleAutoGain();
-    assert.ok(content.autoGain <= 6);
+    content.sampleLoudness();
+    assert.ok(content.normalizerGain <= 6);
   }
 });
 
@@ -444,48 +464,48 @@ test('content auto gate holds through silence and the deadband avoids jitter', (
   addPlayingPlayer(content);
   content.applyState(100, true);
 
-  const gain = content.gain;
+  const normalizer = content.normalizer;
   setAnalyserDb(content.inputAnalyser, -60);
-  content.sampleAutoGain();
-  assert.equal(content.autoGain, 1);
-  assert.equal(gain.gain.value, 1);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 1);
+  assert.equal(normalizer.gain.value, 1);
 
-  const eventCount = gain.gain.events.length;
+  const eventCount = normalizer.gain.events.length;
   setAnalyserDb(content.inputAnalyser, -16);
-  content.sampleAutoGain();
-  assert.equal(content.autoGain, 1);
-  assert.equal(gain.gain.events.length, eventCount);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 1);
+  assert.equal(normalizer.gain.events.length, eventCount);
 });
 
-test('content auto polling runs only while playing and Auto is on', () => {
+test('content loudness polling runs only while playing and loudness is enabled', () => {
   const { content, timers } = loadContent();
   const player = addPlayingPlayer(content);
 
   content.applyState(100, true);
-  assert.notEqual(content.autoTimer, 0);
+  assert.notEqual(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 1);
 
   player.paused = true;
   content.refreshPlayers(true);
-  assert.equal(content.autoTimer, 0);
+  assert.equal(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 0);
 
   player.paused = false;
   content.refreshPlayers(true);
-  assert.notEqual(content.autoTimer, 0);
+  assert.notEqual(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 1);
 
   content.audioContext.state = 'suspended';
   content.refreshPlayers(true);
-  assert.equal(content.autoTimer, 0);
+  assert.equal(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 0);
 
   content.audioContext.state = 'running';
   content.refreshPlayers(true);
-  assert.notEqual(content.autoTimer, 0);
+  assert.notEqual(content.loudnessTimer, 0);
 
   content.applyState(100, false);
-  assert.equal(content.autoTimer, 0);
+  assert.equal(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 0);
 });
 
@@ -495,17 +515,19 @@ test('content restores manual gain, including strict silence at 0%', () => {
   content.applyState(100, true);
 
   setAnalyserDb(content.inputAnalyser, -40);
-  content.sampleAutoGain();
-  assert.equal(content.gain.gain.value, 6);
+  content.sampleLoudness();
+  assert.equal(content.normalizer.gain.value, 6);
 
   content.applyState(100, false);
   assert.equal(content.auto, false);
   assert.equal(content.gain.gain.value, 1);
-  assert.equal(lastTargetEvent(content.gain).constant, 0.01);
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.01);
 
   content.applyState(0, false);
   assert.equal(content.gain.gain.value, 0);
   assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
+  assert.equal(content.normalizer.gain.value, 1);
 
   content.applyState(250, false);
   assert.equal(content.gain.gain.value, 2.5);
@@ -513,9 +535,161 @@ test('content restores manual gain, including strict silence at 0%', () => {
   content.applyState(0, false);
   assert.equal(content.gain.gain.value, 0);
   content.applyState(0, true);
-  assert.equal(content.gain.gain.value, 0.25);
+  assert.equal(content.gain.gain.value, 1);
+  assert.equal(content.normalizer.gain.value, 0.25);
   content.applyState(0, false);
   assert.equal(content.gain.gain.value, 0);
+});
+
+test('content manual normalization narrows loudness swings and keeps higher levels louder', () => {
+  for (const levelValue of [200, 400, 600]) {
+    const quiet = manualMeasurement(levelValue, -36);
+    const loud = manualMeasurement(levelValue, -12);
+    const inputSwing = 24;
+    const outputSwing = quiet.outputDb - loud.outputDb;
+
+    assert.ok(quiet.effective <= 6 + 1e-9, `${levelValue}% quiet gain exceeded 6x`);
+    assert.ok(loud.effective <= 6 + 1e-9, `${levelValue}% loud gain exceeded 6x`);
+    assert.ok(
+      outputSwing < inputSwing * 0.6,
+      `${levelValue}% reduced a ${inputSwing} dB swing only to ${outputSwing.toFixed(2)} dB`,
+    );
+    assert.ok(quiet.outputDb < loud.outputDb);
+  }
+
+  const outputs = [200, 400, 600].map((levelValue) => manualMeasurement(levelValue, -22).outputDb);
+  assert.ok(outputs[0] < outputs[1], `200% output ${outputs[0]} should be below 400%`);
+  assert.ok(outputs[1] < outputs[2], `400% output ${outputs[1]} should be below 600%`);
+});
+
+test('content manual normalization attacks peaks quickly and releases lifts slowly', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(200, false);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 2.5);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.9);
+
+  setAnalyserDb(content.inputAnalyser, -5);
+  content.sampleLoudness();
+  assert.ok(content.normalizerGain < 0.5);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.1);
+
+  const eventCount = content.normalizer.gain.events.length;
+  setAnalyserDb(content.inputAnalyser, -7);
+  content.sampleLoudness();
+  assert.equal(content.normalizer.gain.events.length, eventCount);
+});
+
+test('content gates normalization below -45 dBFS even at 600%', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(600, false);
+
+  setAnalyserDb(content.inputAnalyser, -10);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 0.25);
+
+  const eventCount = content.normalizer.gain.events.length;
+  setAnalyserDb(content.inputAnalyser, -60);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 0.25);
+  assert.equal(content.normalizer.gain.events.length, eventCount);
+
+  setAnalyserDb(content.inputAnalyser, -44);
+  content.sampleLoudness();
+  assert.ok(content.normalizerGain > 0.25);
+  assert.ok(content.gain.gain.value * content.normalizer.gain.value <= 6 + 1e-9);
+});
+
+test('content leaves 0% silent and 100% transparent without idle polling', () => {
+  const { content, timers } = loadContent();
+  addPlayingPlayer(content);
+
+  content.applyState(300, false);
+  assert.equal(timers.intervalCount(), 1);
+
+  content.applyState(0, false);
+  assert.equal(content.gain.gain.value, 0);
+  assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+
+  const gainEvents = content.gain.gain.events.length;
+  const normalizerEvents = content.normalizer.gain.events.length;
+  setAnalyserDb(content.inputAnalyser, -6);
+  content.sampleLoudness();
+  assert.equal(content.gain.gain.value, 0);
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(content.gain.gain.events.length, gainEvents);
+  assert.equal(content.normalizer.gain.events.length, normalizerEvents);
+
+  content.applyState(100, false);
+  assert.equal(content.gain.gain.value, 1);
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+});
+
+test('content preserves effective gain across Manual and Auto handoffs', () => {
+  const { content } = loadContent();
+  const player = addPlayingPlayer(content, 'https://site.example/video.mp4', { time: 42 });
+  content.applyState(200, false);
+
+  setAnalyserDb(content.inputAnalyser, -24);
+  content.sampleLoudness();
+  const manualEffective = content.gain.gain.value * content.normalizer.gain.value;
+  assert.ok(manualEffective > 1);
+
+  content.applyState(100, true);
+  assert.equal(content.gain.gain.value, 1);
+  assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
+  assert.equal(content.normalizer.gain.events.at(-1).type, 'setValueAtTime');
+  assert.ok(Math.abs(content.normalizer.gain.value - manualEffective) < 1e-9);
+  assert.ok(
+    Math.abs(content.gain.gain.value * content.normalizer.gain.value - manualEffective) < 1e-9,
+  );
+  assert.notEqual(content.loudnessTimer, 0);
+
+  content.applyState(250, false);
+  assert.equal(content.gain.gain.value, 2.5);
+  assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
+  assert.equal(content.normalizer.gain.events.at(-1).type, 'setValueAtTime');
+  assert.ok(
+    Math.abs(content.gain.gain.value * content.normalizer.gain.value - manualEffective) < 1e-9,
+  );
+
+  content.applyState(100, false);
+  assert.equal(content.gain.gain.value, 1);
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(player.loadCalls, 0);
+  assert.equal(player.currentTime, 42);
+  assert.equal(player.playCalls, 0);
+});
+
+test('content clamps combined gain immediately when the slider rises', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(200, false);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 2.5);
+  assert.equal(content.gain.gain.value * content.normalizer.gain.value, 5);
+
+  content.applyState(600, false);
+  assert.equal(content.gain.gain.value, 6);
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(content.normalizer.gain.events.at(-1).type, 'setValueAtTime');
+  assert.equal(content.gain.gain.value * content.normalizer.gain.value, 6);
+
+  setAnalyserDb(content.inputAnalyser, -10);
+  content.sampleLoudness();
+  assert.ok(content.gain.gain.value * content.normalizer.gain.value <= 6 + 1e-9);
 });
 
 test('content mode switches never reload a routed player or reset currentTime', () => {

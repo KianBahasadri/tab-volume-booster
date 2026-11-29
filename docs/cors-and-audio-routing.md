@@ -1,6 +1,6 @@
 # CORS Handling and Audio Routing
 
-Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes them through a per-frame `AudioContext`, pre-gain analyser, `GainNode`, and post-gain limiter, while `background.js` enables CORS on cross-origin `media` responses for boosted and Auto-enabled tabs.
+Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes them through a per-frame `AudioContext`, pre-gain analyser, manual `GainNode`, post-gain loudness `GainNode`, and limiter, while `background.js` enables CORS on cross-origin `media` responses for boosted and Auto-enabled tabs.
 
 ## Cross-Origin Media Header Injection (`background.js`)
 
@@ -31,16 +31,19 @@ Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes 
 - `watchRoot(root)` attaches capture-phase listeners for `playing`, `loadeddata`, `pause`, `ended`, `emptied`, and `encrypted`, starts `MutationObserver` (`{ childList: true, subtree: true }`), and runs `findPlayers(root)`.
 - `findPlayers(root)` traverses `root.querySelectorAll('*')`, records `HTMLMediaElement` instances, and recursively watches open `element.shadowRoot` trees.
 
-## Web Audio Graph, Auto Gain, and Limiting
+## Web Audio Graph, Loudness Normalization, and Limiting
 
 - `canRoute(player)` allows elements with no `mediaKeys`, not in `encrypted`/`unavailable`, empty `sinkId`, and either `srcObject instanceof MediaStream` or a `currentSrc` that is `data:`, same-origin (including same-origin `blob:` MSE URLs), or `crossOrigin !== null`.
-- `startAudio()` lazily creates one `AudioContext` per frame with a pre-gain `AnalyserNode` (`fftSize = 2048`), a `GainNode`, and a `DynamicsCompressorNode` limiter. The graph is `createMediaElementSource → inputAnalyser → gain → limiter → destination`, with only one compressor created.
-- The built-in limiter is a clean peak guard: `threshold = -2 dB`, `knee = 0`, `ratio = 20`, `attack = 3 ms`, `release = 100 ms`, so boosted transients are caught after Auto or manual gain.
+- `startAudio()` lazily creates one `AudioContext` per frame with a pre-gain `AnalyserNode` (`fftSize = 2048`), a manual `GainNode`, a post-gain loudness `GainNode` (`normalizer`), and a `DynamicsCompressorNode` limiter. The graph is `createMediaElementSource → inputAnalyser → gain → normalizer → limiter → destination`, with only one compressor and no analyser other than the input analyser. If the output meter from KIAN-1170 is present, its analyser sits between the limiter and `audioContext.destination`.
+- The built-in limiter is a clean peak guard: `threshold = -2 dB`, `knee = 0`, `ratio = 20`, `attack = 3 ms`, `release = 100 ms`, so boosted transients are caught after both gain stages.
 - `resumeAudio()` resumes a suspended `AudioContext` while `auto || level !== 100`, both on `startAudio()` and on any trusted capture-phase `pointerup` or non-repeat `keydown` in the frame.
-- `applyState(level, auto)` validates both values, starts observation and routing when either is active, and reports `suspended` while active with a non-running context. Manual gain ramps with `setTargetAtTime(level / 100, now, 0.01)`; manual `0%` uses `setValueAtTime(0, now)` for strict silence. Auto-off immediately clears the sampling interval and reapplies the preserved manual gain.
 - `route(player)` checks `player.mozAudioCaptured` first (Firefox can otherwise allow a duplicate silent source node), then connects `audioContext.createMediaElementSource(player).connect(inputAnalyser)` and records `routed.add(player)` or `unavailable.add(player)` on failure.
-- Auto gain samples `inputAnalyser.getFloatTimeDomainData()` before the gain node, so it stays feedforward and cannot fight the limiter. The 75 ms interval runs only while Auto is on, the context is running, and at least one routed player is playing.
-- The controller targets `-16 dBFS` RMS with a `-45 dBFS` noise-floor hold, a `±1.5 dB` deadband, and a `0.25×`–`6.0×` clamp. Corrections below the target use a fast `0.1 s` attack; corrections above it use a slow `0.9 s` release; every change goes through `gain.gain.setTargetAtTime(...)`.
+- `applyState(level, auto)` validates both values, starts observation and routing when either is active, and reports `suspended` while active with a non-running context. Manual `0%` sets `gain.gain.setValueAtTime(0, now)` and resets `normalizer.gain` to `1` for strict silence. Manual `100%` ramps both gain stages to `1` and stops the loudness timer for transparent unity passthrough. Other manual levels ramp `gain` to `level / 100` in `0.01 s` and clamp `normalizer` immediately so `gain * normalizer` stays at or below `6.0×`.
+- Auto mode keeps `gain` at `1.0` and drives only `normalizer` toward `-16 dBFS` across `[0.25, 6.0]`. Entering Auto hands over the current effective gain (`previousLevel / 100 * normalizerGain`, clamped to `[0.25, 6.0]`); leaving Auto divides that effective gain back across the new manual gain when the normalizer window allows it. Neither handoff reloads a player.
+- The shared loudness controller samples `inputAnalyser.getFloatTimeDomainData()` before the manual gain, so it stays feedforward and cannot fight the limiter. Updates are gated below `-45 dBFS` pre-gain, so quiet pauses and boosted background hiss never pump gain upward.
+- Manual normalization targets `clamp(-16 + 0.5 * gainDb, -36, -6)` dBFS, where `gainDb = 20 * log10(level / 100)`. Scaling the target with the slider keeps higher manual levels louder, while a bounded normalizer window (`0.25×` attenuation to `2.5×` lift, further capped by `6.0× / manualGain`) strongly reduces quiet-vs-loud swings.
+- Both modes use a `±1.5 dB` deadband, a fast `0.1 s` attack when the signal is above target, a slow `0.9 s` release when it is below target, and `normalizer.gain.setTargetAtTime(...)` for smooth transitions.
+- The 75 ms loudness interval runs only while `auto || (level !== 100 && level !== 0)`, the context is running, and at least one routed player is playing.
 
 ## Remaining Browser Limitations
 
