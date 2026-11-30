@@ -3,17 +3,28 @@
 
   const normalLevel = 100;
   const maxLevel = 600;
-  const loudnessTargetDb = -16;
-  const manualTargetMinDb = -36;
-  const manualTargetMaxDb = -6;
-  const loudnessNoiseFloorDb = -45;
-  const loudnessDeadbandDb = 1.5;
-  const minLoudnessGain = 0.25;
-  const maxLoudnessGain = maxLevel / normalLevel;
-  const maxManualNormalizerGain = 2.5;
-  const loudnessAttackSeconds = 0.1;
-  const loudnessReleaseSeconds = 0.9;
-  const loudnessSampleMs = 75;
+  const noiseFloorDb = -45;
+  const noiseFloor = 10 ** (noiseFloorDb / 20);
+  const autoSampleMs = 40;
+  const autoPeakHoldSeconds = 4;
+  const autoReleaseDbPerSecond = 1;
+  const autoDeadbandDb = 0.5;
+  const autoAttackSeconds = 0.045;
+  const autoReleaseSeconds = 0.25;
+  const autoSnapPeak = 1.25;
+  const autoOvershootSmoothing = 0.25;
+  const autoMinGain = 0.25;
+  const autoMaxGain = maxLevel / normalLevel;
+  const normalizeDeadbandDb = 1.5;
+  const normalizeAttackSeconds = 0.1;
+  const normalizeReleaseSeconds = 0.7;
+  const manualNormalizeTargetDb = -18;
+  const autoNormalizeTargetDb = -12;
+  const manualNormalizeMinGain = 0.2;
+  const manualNormalizeMaxGain = 3;
+  const autoNormalizeMinGain = 0.2;
+  const autoNormalizeMaxGain = 4;
+  const autoMakeupGain = 2.5;
   const meterSampleMs = 35;
   const mediaEvents = ['playing', 'loadeddata', 'pause', 'ended', 'emptied', 'encrypted'];
   const players = new Set();
@@ -27,15 +38,21 @@
 
   let level = normalLevel;
   let auto = false;
+  let normalize = false;
   let audioContext;
   let inputAnalyser;
   let loudnessSamples;
-  let gain;
   let normalizer;
+  let compressor;
+  let gain;
   let limiter;
   let outputAnalyser;
   let meterSamples;
   let normalizerGain = 1;
+  let trackedPeak = 0;
+  let trackedPeakAt = 0;
+  let lastAutoSampleAt = 0;
+  let autoInitialized = false;
   let loudnessTimer = 0;
   let meterTimer = 0;
   let meterSettled = true;
@@ -272,94 +289,89 @@
     inputAnalyser.fftSize = 2048;
     loudnessSamples = new Float32Array(inputAnalyser.fftSize);
 
-    gain = audioContext.createGain();
-    gain.gain.value = auto ? 1 : level / normalLevel;
-
     normalizer = audioContext.createGain();
     normalizer.gain.value = 1;
+    normalizerGain = 1;
+
+    compressor = audioContext.createDynamicsCompressor();
+    applyCompressor();
+
+    gain = audioContext.createGain();
+    gain.gain.value = gainTarget();
 
     limiter = audioContext.createDynamicsCompressor();
-    limiter.threshold.value = -2;
+    limiter.threshold.value = -0.5;
     limiter.knee.value = 0;
     limiter.ratio.value = 20;
     limiter.attack.value = 0.003;
-    limiter.release.value = 0.1;
+    limiter.release.value = 0.08;
 
     outputAnalyser = audioContext.createAnalyser();
     outputAnalyser.fftSize = 2048;
     meterSamples = new Float32Array(outputAnalyser.fftSize);
 
-    inputAnalyser.connect(gain);
-    gain.connect(normalizer);
-    normalizer.connect(limiter);
+    inputAnalyser.connect(normalizer);
+    normalizer.connect(compressor);
+    compressor.connect(gain);
+    gain.connect(limiter);
     limiter.connect(outputAnalyser);
     outputAnalyser.connect(audioContext.destination);
     audioContext.addEventListener('statechange', () => refreshPlayers());
+    if (auto && !normalize) resetAutoTracker();
     resumeAudio();
   }
 
   function resumeAudio() {
     if (
-      (auto || level !== normalLevel || meterPorts.size > 0) &&
+      (auto || normalize || level !== normalLevel || meterPorts.size > 0) &&
       audioContext?.state === 'suspended'
     ) {
       audioContext.resume().catch(() => refreshPlayers());
     }
   }
 
-  function applyManualGain(wasAuto) {
-    if (!gain || !normalizer) return;
-    const now = audioContext.currentTime;
-    const manualGain = level / normalLevel;
-    gain.gain.cancelScheduledValues(now);
-    normalizer.gain.cancelScheduledValues(now);
-
-    if (manualGain === 0) {
-      gain.gain.setValueAtTime(0, now);
-      normalizer.gain.setValueAtTime(1, now);
-      normalizerGain = 1;
-      return;
-    }
-
-    if (manualGain === 1) {
-      gain.gain.setTargetAtTime(1, now, 0.01);
-      normalizer.gain.setTargetAtTime(1, now, 0.01);
-      normalizerGain = 1;
-      return;
-    }
-
-    const previousNormalizerGain = normalizerGain;
-    const normalizerCap = Math.min(
-      maxManualNormalizerGain,
-      maxLoudnessGain / manualGain,
-    );
-    let target = wasAuto ? previousNormalizerGain / manualGain : previousNormalizerGain;
-    target = Math.min(normalizerCap, Math.max(minLoudnessGain, target));
-    normalizerGain = target;
-
-    if (wasAuto) {
-      // Move both stages together so the effective gain is continuous and never exceeds 6x.
-      gain.gain.setValueAtTime(manualGain, now);
-      normalizer.gain.setValueAtTime(target, now);
-      return;
-    }
-
-    gain.gain.setTargetAtTime(manualGain, now, 0.01);
-    if (target < previousNormalizerGain) normalizer.gain.setValueAtTime(target, now);
+  function gainTarget() {
+    if (auto) return normalize ? autoMakeupGain : 1;
+    return level / normalLevel;
   }
 
-  function engageAutoGain(previousLevel) {
+  function applyCompressor() {
+    if (!compressor) return;
+    compressor.threshold.value = normalize ? -24 : 0;
+    compressor.knee.value = normalize ? 12 : 0;
+    compressor.ratio.value = normalize ? 6 : 1;
+    compressor.attack.value = normalize ? 0.01 : 0.003;
+    compressor.release.value = normalize ? 0.25 : 0.1;
+  }
+
+  function resetAutoTracker() {
+    autoInitialized = false;
+    trackedPeak = 0;
+    trackedPeakAt = 0;
+    lastAutoSampleAt = 0;
+  }
+
+  function applyMode(wasAuto, wasNormalize) {
+    applyCompressor();
     if (!gain || !normalizer) return;
-    const effective = Math.min(
-      maxLoudnessGain,
-      Math.max(minLoudnessGain, (previousLevel / normalLevel) * normalizerGain),
-    );
-    normalizerGain = effective;
+
+    if (auto && !normalize && (!wasAuto || wasNormalize)) resetAutoTracker();
+
     const now = audioContext.currentTime;
+    const target = gainTarget();
     gain.gain.cancelScheduledValues(now);
-    gain.gain.setValueAtTime(1, now);
-    normalizer.gain.cancelScheduledValues(now);
-    normalizer.gain.setValueAtTime(effective, now);
+    if (target === 0) gain.gain.setValueAtTime(0, now);
+    else gain.gain.setTargetAtTime(target, now, 0.01);
+
+    if (!auto && !normalize) {
+      normalizerGain = 1;
+      normalizer.gain.cancelScheduledValues(now);
+      normalizer.gain.setTargetAtTime(1, now, 0.01);
+    } else if (!auto && normalize && level === 0) {
+      normalizerGain = 1;
+      normalizer.gain.cancelScheduledValues(now);
+      normalizer.gain.setValueAtTime(1, now);
+    }
   }
 
   function hasPlayingRoutedPlayer() {
@@ -373,16 +385,66 @@
   }
 
   function loudnessEnabled() {
-    return auto || (level !== normalLevel && level !== 0);
+    if (auto) return true;
+    return normalize && level !== 0;
   }
 
-  function manualTargetDb(value) {
-    const gainDb = 20 * Math.log10(value / normalLevel);
-    // -6 dBFS keeps 400% and 600% audibly distinct; the limiter still guards peaks above it.
-    return Math.min(
-      manualTargetMaxDb,
-      Math.max(manualTargetMinDb, loudnessTargetDb + 0.5 * gainDb),
-    );
+  function sampleAutoPeak(inputPeak) {
+    const now = audioContext.currentTime;
+    if (inputPeak < noiseFloor) {
+      lastAutoSampleAt = now;
+      return;
+    }
+
+    if (!autoInitialized) {
+      autoInitialized = true;
+      trackedPeak = inputPeak;
+      trackedPeakAt = now;
+      lastAutoSampleAt = now;
+    } else {
+      const elapsed = Math.max(0, now - lastAutoSampleAt);
+      if (inputPeak > trackedPeak) {
+        if (inputPeak * normalizerGain > autoSnapPeak) trackedPeak = inputPeak;
+        else trackedPeak += (inputPeak - trackedPeak) * autoOvershootSmoothing;
+        trackedPeakAt = now;
+      } else if (now - trackedPeakAt >= autoPeakHoldSeconds) {
+        // Hold peaks for 4 s, then release at 1 dB/s so quiet passages stay quiet.
+        const release = 10 ** (-(autoReleaseDbPerSecond * elapsed) / 20);
+        trackedPeak = Math.max(inputPeak, trackedPeak * release);
+      }
+      lastAutoSampleAt = now;
+    }
+
+    const desired = Math.min(autoMaxGain, Math.max(autoMinGain, 1 / trackedPeak));
+    const errorDb = 20 * Math.log10(desired / normalizerGain);
+    if (Math.abs(errorDb) <= autoDeadbandDb) return;
+
+    const timeConstant =
+      desired < normalizerGain ? autoAttackSeconds : autoReleaseSeconds;
+    normalizerGain = desired;
+    normalizer.gain.cancelScheduledValues(now);
+    normalizer.gain.setTargetAtTime(desired, now, timeConstant);
+  }
+
+  function sampleNormalizeRms(rms) {
+    const rmsDb = 20 * Math.log10(rms);
+    if (!Number.isFinite(rmsDb) || rmsDb < noiseFloorDb) return;
+
+    const targetDb = auto ? autoNormalizeTargetDb : manualNormalizeTargetDb;
+    const errorDb = targetDb - (rmsDb + 20 * Math.log10(normalizerGain));
+    if (Math.abs(errorDb) <= normalizeDeadbandDb) return;
+
+    const minGain = auto ? autoNormalizeMinGain : manualNormalizeMinGain;
+    const maxGain = auto ? autoNormalizeMaxGain : manualNormalizeMaxGain;
+    const desired = Math.min(maxGain, Math.max(minGain, normalizerGain * 10 ** (errorDb / 20)));
+    if (desired === normalizerGain) return;
+
+    const timeConstant =
+      desired < normalizerGain ? normalizeAttackSeconds : normalizeReleaseSeconds;
+    normalizerGain = desired;
+    const now = audioContext.currentTime;
+    normalizer.gain.cancelScheduledValues(now);
+    normalizer.gain.setTargetAtTime(desired, now, timeConstant);
   }
 
   function sampleLoudness() {
@@ -397,40 +459,32 @@
     }
 
     inputAnalyser.getFloatTimeDomainData(loudnessSamples);
+    if (auto && !normalize) {
+      let inputPeak = 0;
+      for (const sample of loudnessSamples) {
+        const value = Math.abs(sample);
+        if (value > inputPeak) inputPeak = value;
+      }
+      sampleAutoPeak(inputPeak);
+      return;
+    }
+
     let sum = 0;
     for (const sample of loudnessSamples) sum += sample * sample;
-    const rms = Math.sqrt(sum / loudnessSamples.length);
-    const rmsDb = 20 * Math.log10(rms);
-    if (!Number.isFinite(rmsDb) || rmsDb < loudnessNoiseFloorDb) return;
-
-    const manualGain = auto ? 1 : level / normalLevel;
-    const postGainDb = rmsDb + 20 * Math.log10(manualGain);
-    const targetDb = auto ? loudnessTargetDb : manualTargetDb(level);
-    const errorDb = targetDb - (postGainDb + 20 * Math.log10(normalizerGain));
-    if (Math.abs(errorDb) <= loudnessDeadbandDb) return;
-
-    const maxNormalizer = auto
-      ? maxLoudnessGain
-      : Math.min(maxManualNormalizerGain, maxLoudnessGain / manualGain);
-    const desired = Math.min(
-      maxNormalizer,
-      Math.max(minLoudnessGain, normalizerGain * 10 ** (errorDb / 20)),
-    );
-    if (desired === normalizerGain) return;
-
-    const timeConstant =
-      desired < normalizerGain ? loudnessAttackSeconds : loudnessReleaseSeconds;
-    normalizerGain = desired;
-    const now = audioContext.currentTime;
-    normalizer.gain.cancelScheduledValues(now);
-    normalizer.gain.setTargetAtTime(desired, now, timeConstant);
+    sampleNormalizeRms(Math.sqrt(sum / loudnessSamples.length));
   }
 
   function syncLoudnessTimer() {
     const shouldRun =
       loudnessEnabled() && audioContext?.state === 'running' && hasPlayingRoutedPlayer();
     if (shouldRun && !loudnessTimer) {
-      loudnessTimer = setInterval(sampleLoudness, loudnessSampleMs);
+      if (auto && !normalize && autoInitialized) {
+        // Do not count paused/suspended time as audible release time.
+        const now = audioContext.currentTime;
+        lastAutoSampleAt = now;
+        trackedPeakAt = now;
+      }
+      loudnessTimer = setInterval(sampleLoudness, autoSampleMs);
     } else if (!shouldRun && loudnessTimer) {
       clearInterval(loudnessTimer);
       loudnessTimer = 0;
@@ -486,7 +540,7 @@
   }
 
   function refreshPlayers(forceReport = false) {
-    const active = auto || level !== normalLevel;
+    const active = auto || normalize || level !== normalLevel;
     const metering = meterPorts.size > 0;
     let playing = 0;
     let compatible = 0;
@@ -562,7 +616,10 @@
     if (!(player instanceof HTMLMediaElement)) return;
 
     if (event.type === 'encrypted') encrypted.add(player);
-    if (event.type === 'emptied') encrypted.delete(player);
+    if (event.type === 'emptied') {
+      encrypted.delete(player);
+      resetAutoTracker();
+    }
     players.add(player);
     refreshPlayers();
   }
@@ -599,24 +656,25 @@
     if (elementsChanged) refreshPlayers();
   });
 
-  function applyState(value, autoValue) {
+  function applyState(value, autoValue, normalizeValue) {
     if (!Number.isInteger(value) || value < 0 || value > maxLevel) return;
-    if (typeof autoValue !== 'boolean') return;
-    if (level === value && auto === autoValue) return;
+    if (typeof autoValue !== 'boolean' || typeof normalizeValue !== 'boolean') return;
+    if (level === value && auto === autoValue && normalize === normalizeValue) return;
 
     const wasAuto = auto;
-    const previousLevel = level;
+    const wasNormalize = normalize;
     level = value;
     auto = autoValue;
+    normalize = normalizeValue;
 
-    if ((auto || level !== normalLevel) && !watchedRoots.has(document)) watchRoot(document);
-
-    if (auto) {
-      if (!wasAuto) engageAutoGain(previousLevel);
-    } else {
-      applyManualGain(wasAuto);
+    if (
+      (auto || normalize || level !== normalLevel) &&
+      !watchedRoots.has(document)
+    ) {
+      watchRoot(document);
     }
 
+    applyMode(wasAuto, wasNormalize);
     resumeAudio();
     refreshPlayers(true);
   }
@@ -649,7 +707,7 @@
     if (!message || typeof message !== 'object') return;
 
     if (message.type === 'state-changed') {
-      applyState(message.level, message.auto);
+      applyState(message.level, message.auto, message.normalize);
       return;
     }
 
@@ -674,7 +732,7 @@
       browser.runtime
         .sendMessage({ type: 'get-level' })
         .then((response) => {
-          if (response) applyState(response.level, response.auto);
+          if (response) applyState(response.level, response.auto, response.normalize);
         })
         .catch(() => {});
     }
@@ -683,7 +741,7 @@
   browser.runtime
     .sendMessage({ type: 'get-level' })
     .then((response) => {
-      if (response) applyState(response.level, response.auto);
+      if (response) applyState(response.level, response.auto, response.normalize);
     })
     .catch(() => {});
 })();

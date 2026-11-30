@@ -27,6 +27,12 @@
       align-items: center;
       gap: 8px;
     }
+    .controls {
+      flex-wrap: wrap;
+    }
+    .controls #pin {
+      margin-left: auto;
+    }
     label {
       flex: 1;
       font-weight: 600;
@@ -68,11 +74,13 @@
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
-    [role="status"] {
-      flex: 1;
-      min-width: 0;
+    #status {
+      margin-top: 8px;
       color: light-dark(#4b5563, #d2d5de);
       font-size: 12px;
+    }
+    #status:empty {
+      display: none;
     }
     .meter-row {
       display: flex;
@@ -180,12 +188,13 @@
     </div>
     <span id="clip" class="clip" hidden>CLIP</span>
   </div>
-  <div class="row">
-    <button id="auto" type="button" aria-pressed="false" title="Automatically keep playback at a comfortable volume">Auto</button>
+  <div class="row controls">
+    <button id="auto" type="button" aria-pressed="false" title="Automatically maximize loudness while preserving dynamics">Auto</button>
+    <button id="normalize" type="button" aria-pressed="false" title="Compress dynamic range so quiet and loud sounds play at similar loudness">Normalize</button>
     <button id="reset" type="button" disabled>Reset</button>
-    <span id="status" role="status"></span>
     <button id="pin" type="button">Pin</button>
   </div>
+  <div id="status" role="status"></div>
   <footer class="footer">
     <a id="versionStatus" target="_blank" rel="noopener noreferrer" title="Checking for updates…">
       <span id="versionLabel"></span>

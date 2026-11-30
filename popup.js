@@ -9,6 +9,7 @@ const inSidebar = browser.extension?.getViews?.({ type: 'sidebar' })?.includes(w
 
 const slider = document.getElementById('level');
 const autoButton = document.getElementById('auto');
+const normalizeButton = document.getElementById('normalize');
 const valueOutput = document.getElementById('value');
 const resetButton = document.getElementById('reset');
 const statusElement = document.getElementById('status');
@@ -34,6 +35,7 @@ let activeTabId;
 let activeWindowId;
 let currentLevel = normalLevel;
 let currentAuto = false;
+let currentNormalize = false;
 let unavailablePage = false;
 let syncId = 0;
 let animationFrame = 0;
@@ -224,13 +226,18 @@ function render() {
   valueOutput.value = currentAuto ? 'Auto' : `${currentLevel}%`;
   autoButton.setAttribute('aria-pressed', String(currentAuto));
   autoButton.disabled = unavailablePage;
-  resetButton.disabled = unavailablePage || (!currentAuto && currentLevel === normalLevel);
+  normalizeButton.setAttribute('aria-pressed', String(currentNormalize));
+  normalizeButton.disabled = unavailablePage;
+  resetButton.disabled =
+    unavailablePage ||
+    (!currentAuto && !currentNormalize && currentLevel === normalLevel);
   renderStatus();
 }
 
-function renderState(level, auto) {
+function renderState(level, auto, normalize) {
   currentLevel = level;
   currentAuto = auto;
+  currentNormalize = normalize;
   render();
 }
 
@@ -256,6 +263,7 @@ function renderStatus() {
     suspended ||= frame.suspended;
   }
 
+  const active = currentAuto || currentNormalize || currentLevel !== normalLevel;
   let message = '';
   if (restrictedAfterRouting) {
     message = 'A player switched to restricted audio. Reload the page to restore native playback.';
@@ -263,29 +271,36 @@ function renderStatus() {
     message = 'Start audio or video to hear the adjustment.';
   } else if (!compatible) {
     message = 'Audio from this player is unavailable to the extension.';
-  } else if ((currentAuto || currentLevel !== normalLevel) && suspended) {
+  } else if (active && suspended) {
     message = 'Click the player to enable audio processing.';
-  } else if (!currentAuto && currentLevel === normalLevel && metered === 0) {
+  } else if (!active && metered === 0) {
     if (suspended) message = 'Click the player to enable live metering.';
     else if (unroutedCors > 0) message = 'Adjust volume to meter cross-origin audio.';
   }
   statusElement.textContent = message;
 }
 
-function sendState(level, auto) {
+function sendState(level, auto, normalize) {
   currentLevel = level;
   currentAuto = auto;
+  currentNormalize = normalize;
   render();
   if (!Number.isInteger(activeTabId)) return;
   browser.runtime
-    .sendMessage({ type: 'set-state', tabId: activeTabId, level, auto })
+    .sendMessage({ type: 'set-state', tabId: activeTabId, level, auto, normalize })
     .catch(() => {});
 }
 
 function handleStateChanged(message) {
   if (message.tabId !== activeTabId) return;
-  if (!Number.isInteger(message.level) || typeof message.auto !== 'boolean') return;
-  renderState(message.level, message.auto);
+  if (
+    !Number.isInteger(message.level) ||
+    typeof message.auto !== 'boolean' ||
+    typeof message.normalize !== 'boolean'
+  ) {
+    return;
+  }
+  renderState(message.level, message.auto, message.normalize);
 }
 
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -307,15 +322,19 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
 slider.addEventListener('input', () => {
   if (unavailablePage || currentAuto) return;
-  sendState(slider.valueAsNumber, currentAuto);
+  sendState(slider.valueAsNumber, currentAuto, currentNormalize);
 });
 autoButton.addEventListener('click', () => {
   if (unavailablePage) return;
-  sendState(currentLevel, !currentAuto);
+  sendState(currentLevel, !currentAuto, currentNormalize);
+});
+normalizeButton.addEventListener('click', () => {
+  if (unavailablePage) return;
+  sendState(currentLevel, currentAuto, !currentNormalize);
 });
 resetButton.addEventListener('click', () => {
   if (unavailablePage) return;
-  sendState(normalLevel, false);
+  sendState(normalLevel, false, false);
 });
 pinButton.addEventListener('click', () => {
   if (inSidebar) {
@@ -338,13 +357,14 @@ async function syncTab(tabId, focus = false) {
 
   const level = Number.isInteger(response?.level) ? response.level : normalLevel;
   const auto = response?.auto === true;
+  const normalize = response?.normalize === true;
 
   try {
     await browser.tabs.sendMessage(tabId, { type: 'query-status' });
     if (requestId !== syncId) return;
     unavailablePage = false;
     for (const frameId of frameStatuses.keys()) connectMeter(frameId);
-    renderState(level, auto);
+    renderState(level, auto, normalize);
     if (focus) {
       if (slider.disabled) autoButton.focus();
       else slider.focus();
@@ -352,7 +372,7 @@ async function syncTab(tabId, focus = false) {
   } catch {
     if (requestId !== syncId) return;
     unavailablePage = true;
-    renderState(level, auto);
+    renderState(level, auto, normalize);
   }
 }
 
@@ -375,7 +395,7 @@ async function init() {
     .catch(() => []);
   if (!tab || !Number.isInteger(tab.id)) {
     unavailablePage = true;
-    renderState(normalLevel, false);
+    renderState(normalLevel, false, false);
     return;
   }
 

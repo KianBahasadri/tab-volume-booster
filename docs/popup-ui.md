@@ -8,21 +8,22 @@ Controls are rendered in Firefox's native toolbar `action` popup and in the `sid
 - The **Pin** button in the popup calls `browser.sidebarAction.open()` synchronously inside the click handler, then closes the popup. In the sidebar the same button reads **Unpin** and calls `browser.sidebarAction.close()`.
 - `popup.js` detects the sidebar with `browser.extension.getViews({ type: 'sidebar' })?.includes(window)`. The sidebar uses fluid width (`body.sidebar`), while the toolbar popup keeps its fixed `288px` width.
 - Pressing **Escape** closes the toolbar popup natively.
-- On open, `popup.js` queries the active tab, fetches its current `{ level, auto }` via `{ type: 'get-level', tabId }`, sends `{ type: 'query-status' }` to all frames in that tab, and focuses the slider (or the Auto button when Auto has hidden and disabled the slider).
+- On open, `popup.js` queries the active tab, fetches its current `{ level, auto, normalize }` via `{ type: 'get-level', tabId }`, sends `{ type: 'query-status' }` to all frames in that tab, and focuses the slider (or the Auto button when Auto has hidden and disabled the slider).
 
 ## Styling and Controls
 
 - `popup.html` sets `color-scheme: light dark` and uses CSS `light-dark()` tokens for background, text, border, accent, button, and status colors so the UI follows the browser's theme automatically.
 - Controls:
   - Range slider (`#level`, `0`–`600`, step `5`, syncing `aria-valuetext`) paired with `<output id="value">` (`tabular-nums`).
-  - **Auto** toggle button (`#auto`, `aria-pressed`), shared by the toolbar popup and the sidebar.
-  - **Reset** button (`#reset`), disabled when `auto === false && level === 100` or on unavailable pages, returning the tab to manual `100%` with Auto off.
-  - **Pin / Unpin** button (`#pin`), always enabled, including on restricted pages.
-  - Live status region (`<span id="status" role="status">`).
+  - **Auto** toggle (`#auto`) and adjacent **Normalize** toggle (`#normalize`), both `aria-pressed` buttons sharing the accent pressed style, with descriptive tooltips.
+  - **Reset** button (`#reset`), disabled when `!auto && !normalize && level === 100` or on unavailable pages, returning the tab to `{ level: 100, auto: false, normalize: false }`.
+  - **Pin / Unpin** button (`#pin`), right-aligned in the wrapping controls row and always enabled, including on restricted pages.
+  - Live status region (`<div id="status" role="status">`) on its own full-width line below the controls. It collapses when empty via `#status:empty { display: none }`.
   - Bottom-right footer with the installed version, update-status icon, and GitHub repository link.
-- While Auto is on, the manual slider is hidden (`hidden` attribute plus `disabled`) and retains its saved value, the readout shows `Auto`, and Reset stays enabled even at manual `100%`. The live audio level meter stays visible in both modes.
-- Toggling Auto off re-enables and reveals the slider at the preserved manual value and sends the full `{ level, auto }` state to `background.js`. Slider `input` and Reset `click` also send `{ type: 'set-state', tabId, level, auto }`.
-- On restricted pages (`about:*`, `addons.mozilla.org`, or no active tab), the slider, Auto toggle, and Reset are all disabled and the status shows `Unavailable on this page.` Pin/Unpin and the footer remain usable.
+- The controls row wraps cleanly so the fixed `288px` popup and the narrow `220px` sidebar stay readable; Pin/Unpin stays pushed to the right.
+- While Auto is on, the manual slider is hidden (`hidden` attribute plus `disabled`) and retains its saved value, the readout shows `Auto`, and Reset stays enabled. Normalize can be toggled independently; with Normalize on and Auto off, the manual slider stays visible and enabled.
+- Toggling Auto or Normalize sends the full `{ level, auto, normalize }` state to `background.js`. Slider `input` and Reset `click` also send `{ type: 'set-state', tabId, level, auto, normalize }`.
+- On restricted pages (`about:*`, `addons.mozilla.org`, or no active tab), the slider, Auto, Normalize, and Reset are all disabled and the status shows `Unavailable on this page.` Pin/Unpin and the footer remain usable.
 
 ## Version Footer and Update Status
 
@@ -44,7 +45,7 @@ Controls are rendered in Firefox's native toolbar `action` popup and in the `sid
 
 ## State Sync
 
-`popup.js` listens for `{ type: 'state-changed', tabId, level, auto }` broadcasts from `background.js` and re-renders only when `tabId` matches `activeTabId`. It also re-syncs from `tabs.onActivated` for the same window and `tabs.onUpdated` whenever the active tab reports a `loading` or `complete` status transition. Every re-sync increments `syncId`, disconnects the previous meter ports, clears frame statuses and peaks, cancels the animation frame, resets the meter visuals, and ignores stale async responses.
+`popup.js` listens for `{ type: 'state-changed', tabId, level, auto, normalize }` broadcasts from `background.js` and re-renders only when `tabId` matches `activeTabId`. It also re-syncs from `tabs.onActivated` for the same window and `tabs.onUpdated` whenever the active tab reports a `loading` or `complete` status transition. Every re-sync increments `syncId`, disconnects the previous meter ports, clears frame statuses and peaks, cancels the animation frame, resets the meter visuals, and ignores stale async responses.
 
 ## Multi-Frame Status Aggregation
 
@@ -52,11 +53,11 @@ Controls are rendered in Firefox's native toolbar `action` popup and in the `sid
 
 | Priority | Condition | Message |
 | --- | --- | --- |
-| 1 | `query-status` rejected (restricted page such as `about:*` or `addons.mozilla.org`) | `Unavailable on this page.` (also disables slider, Auto, and Reset) |
+| 1 | `query-status` rejected (restricted page such as `about:*` or `addons.mozilla.org`) | `Unavailable on this page.` (also disables slider, Auto, Normalize, and Reset) |
 | 2 | Any frame has `restrictedAfterRouting` | `A player switched to restricted audio. Reload the page to restore native playback.` |
 | 3 | Sum of `playing` across all frames is `0` | `Start audio or video to hear the adjustment.` |
 | 4 | Sum of `compatible` across all frames is `0` | `Audio from this player is unavailable to the extension.` |
-| 5 | `(auto || currentLevel !== 100)` and any frame has `suspended` | `Click the player to enable audio processing.` |
-| 6 | Unboosted (`!auto && currentLevel === 100`), sum of `metered` is `0`, any frame has `suspended` | `Click the player to enable live metering.` |
-| 7 | Unboosted, `metered === 0`, sum of `unroutedCors > 0` | `Adjust volume to meter cross-origin audio.` |
+| 5 | Active (`auto || normalize || currentLevel !== 100`) and any frame has `suspended` | `Click the player to enable audio processing.` |
+| 6 | Inactive (`!auto && !normalize && currentLevel === 100`), sum of `metered` is `0`, any frame has `suspended` | `Click the player to enable live metering.` |
+| 7 | Inactive, `metered === 0`, sum of `unroutedCors > 0` | `Adjust volume to meter cross-origin audio.` |
 | 8 | Otherwise | `""` (empty) |

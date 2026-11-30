@@ -4,6 +4,7 @@ const normalLevel = 100;
 const maxLevel = 600;
 const storageKey = 'tabLevels';
 const autoStorageKey = 'autoTabs';
+const normalizeStorageKey = 'normalizeTabs';
 const corsStorageKey = 'corsTabs';
 const updateCacheKey = 'updateStatus';
 const updateSuccessTtlMs = 60 * 60 * 1000;
@@ -11,6 +12,7 @@ const updateFailureTtlMs = 5 * 60 * 1000;
 const updateTimeoutMs = 5000;
 const levels = new Map();
 const autoTabs = new Set();
+const normalizeTabs = new Set();
 const corsTabs = new Set();
 
 let hydrated = false;
@@ -171,6 +173,7 @@ async function saveState() {
     await browser.storage.session.set({
       [storageKey]: Object.fromEntries(levels),
       [autoStorageKey]: [...autoTabs],
+      [normalizeStorageKey]: [...normalizeTabs],
       [corsStorageKey]: [...corsTabs],
     });
   } catch {
@@ -178,29 +181,34 @@ async function saveState() {
   }
 }
 
-async function updateBadge(tabId, value, auto) {
+async function updateBadge(tabId, value, auto, normalize) {
   try {
-    if (!auto && value === normalLevel) {
+    if (!auto && !normalize && value === normalLevel) {
       await browser.action.setBadgeText({ tabId, text: '' });
       return;
     }
+    const text = auto ? 'AUTO' : value !== normalLevel ? `${value}%` : 'NORM';
     await browser.action.setBadgeBackgroundColor({ tabId, color: '#2456a3' });
     await browser.action.setBadgeTextColor({ tabId, color: '#ffffff' });
-    await browser.action.setBadgeText({ tabId, text: auto ? 'AUTO' : `${value}%` });
+    await browser.action.setBadgeText({ tabId, text });
   } catch {
     // Ignore tabs that closed before the badge update finished.
   }
 }
 
-async function broadcastState(tabId, level, auto) {
+async function broadcastState(tabId, level, auto, normalize) {
   await Promise.all([
-    browser.tabs.sendMessage(tabId, { type: 'state-changed', level, auto }).catch(() => {}),
-    browser.runtime.sendMessage({ type: 'state-changed', tabId, level, auto }).catch(() => {}),
+    browser.tabs
+      .sendMessage(tabId, { type: 'state-changed', level, auto, normalize })
+      .catch(() => {}),
+    browser.runtime
+      .sendMessage({ type: 'state-changed', tabId, level, auto, normalize })
+      .catch(() => {}),
   ]);
 }
 
 const ready = browser.storage.session
-  .get([storageKey, autoStorageKey, corsStorageKey])
+  .get([storageKey, autoStorageKey, normalizeStorageKey, corsStorageKey])
   .then((data) => {
     const saved = data[storageKey];
     if (saved && typeof saved === 'object') {
@@ -219,6 +227,17 @@ const ready = browser.storage.session
         const tabId = Number(id);
         if (Number.isInteger(tabId) && tabId >= 0) {
           autoTabs.add(tabId);
+          corsTabs.add(tabId);
+        }
+      }
+    }
+
+    const savedNormalizeTabs = data[normalizeStorageKey];
+    if (Array.isArray(savedNormalizeTabs)) {
+      for (const id of savedNormalizeTabs) {
+        const tabId = Number(id);
+        if (Number.isInteger(tabId) && tabId >= 0) {
+          normalizeTabs.add(tabId);
           corsTabs.add(tabId);
         }
       }
@@ -266,8 +285,9 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
   await ready;
   const removedLevel = levels.delete(tabId);
   const removedAuto = autoTabs.delete(tabId);
+  const removedNormalize = normalizeTabs.delete(tabId);
   const removedCors = corsTabs.delete(tabId);
-  if (removedLevel || removedAuto || removedCors) await saveState();
+  if (removedLevel || removedAuto || removedNormalize || removedCors) await saveState();
 });
 
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -277,16 +297,22 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   if (message.type === 'get-level') {
     const tabId = Number.isInteger(message.tabId) ? message.tabId : sender.tab?.id;
-    if (!Number.isInteger(tabId)) return Promise.resolve({ level: normalLevel, auto: false });
+    if (!Number.isInteger(tabId)) {
+      return Promise.resolve({ level: normalLevel, auto: false, normalize: false });
+    }
 
     return ready.then(async () => {
       const level = levels.get(tabId) ?? normalLevel;
       const auto = autoTabs.has(tabId);
+      const normalize = normalizeTabs.has(tabId);
       if (sender.frameId === 0) {
-        if (auto || level !== normalLevel) await updateBadge(tabId, level, auto);
-        else if (corsTabs.delete(tabId)) await saveState();
+        if (auto || normalize || level !== normalLevel) {
+          await updateBadge(tabId, level, auto, normalize);
+        } else if (corsTabs.delete(tabId)) {
+          await saveState();
+        }
       }
-      return { level, auto };
+      return { level, auto, normalize };
     });
   }
 
@@ -294,11 +320,20 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const tabId = message.tabId;
     const value = message.level;
     const auto = message.auto;
-    if (!Number.isInteger(tabId) || !isValidLevel(value) || typeof auto !== 'boolean') return;
+    const normalize = message.normalize;
+    if (
+      !Number.isInteger(tabId) ||
+      !isValidLevel(value) ||
+      typeof auto !== 'boolean' ||
+      typeof normalize !== 'boolean'
+    ) {
+      return;
+    }
 
     return ready.then(async () => {
       const previousLevel = levels.get(tabId) ?? normalLevel;
       const previousAuto = autoTabs.has(tabId);
+      const previousNormalize = normalizeTabs.has(tabId);
 
       if (value === normalLevel) {
         levels.delete(tabId);
@@ -314,13 +349,23 @@ browser.runtime.onMessage.addListener((message, sender) => {
         autoTabs.delete(tabId);
       }
 
-      const changed = previousLevel !== value || previousAuto !== auto;
+      if (normalize) {
+        normalizeTabs.add(tabId);
+        corsTabs.add(tabId);
+      } else {
+        normalizeTabs.delete(tabId);
+      }
+
+      const changed =
+        previousLevel !== value ||
+        previousAuto !== auto ||
+        previousNormalize !== normalize;
       await Promise.all([
         saveState(),
-        updateBadge(tabId, value, auto),
-        changed ? broadcastState(tabId, value, auto) : undefined,
+        updateBadge(tabId, value, auto, normalize),
+        changed ? broadcastState(tabId, value, auto, normalize) : undefined,
       ]);
-      return { level: value, auto };
+      return { level: value, auto, normalize };
     });
   }
 });

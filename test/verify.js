@@ -334,7 +334,7 @@ function lastTargetEvent(gain) {
   return gain.gain.events.filter((event) => event.type === 'setTargetAtTime').at(-1);
 }
 
-function loadContent(state = { level: 100, auto: false }) {
+function loadContent(state = { level: 100, auto: false, normalize: false }) {
   const timers = new FakeTimers();
   const listeners = {};
   const sent = [];
@@ -388,9 +388,12 @@ function loadContent(state = { level: 100, auto: false }) {
           'globalThis.__content = {',
           '  enableCors, refreshPlayers, players, reloading, unavailable, routed,',
           '  applyState, route, startAudio, sampleLoudness, syncLoudnessTimer,',
-          '  sampleMeter, syncMeterTimer, resumeAudio, hasPlayingRoutedPlayer,',
+          '  sampleMeter, syncMeterTimer, resumeAudio, hasPlayingRoutedPlayer, resetAutoTracker,',
           '  get auto() { return auto; },',
+          '  get normalize() { return normalize; },',
           '  get normalizerGain() { return normalizerGain; },',
+          '  get trackedPeak() { return trackedPeak; },',
+          '  get autoInitialized() { return autoInitialized; },',
           '  get loudnessTimer() { return loudnessTimer; },',
           '  get meterTimer() { return meterTimer; },',
           '  get meterSettled() { return meterSettled; },',
@@ -398,8 +401,9 @@ function loadContent(state = { level: 100, auto: false }) {
           '  get audioContext() { return audioContext; },',
           '  get inputAnalyser() { return inputAnalyser; },',
           '  get outputAnalyser() { return outputAnalyser; },',
-          '  get gain() { return gain; },',
           '  get normalizer() { return normalizer; },',
+          '  get compressor() { return compressor; },',
+          '  get gain() { return gain; },',
           '  get limiter() { return limiter; },',
           '  get level() { return level; },',
           '};',
@@ -416,7 +420,7 @@ function loadContent(state = { level: 100, auto: false }) {
     return port;
   };
 
-  return { content, timers, sent };
+  return { content, timers, sent, document };
 }
 
 function addPlayingPlayer(content, url = 'https://site.example/video.mp4', options = {}) {
@@ -434,10 +438,10 @@ function mediaEvent(player, type) {
   player.dispatchEvent({ type, bubbles: false });
 }
 
-function manualMeasurement(levelValue, inputDb) {
+function measurement(levelValue, autoValue, normalizeValue, inputDb) {
   const { content } = loadContent();
   addPlayingPlayer(content);
-  content.applyState(levelValue, false);
+  content.applyState(levelValue, autoValue, normalizeValue);
   setAnalyserDb(content.inputAnalyser, inputDb);
   content.sampleLoudness();
   const effective = content.gain.gain.value * content.normalizer.gain.value;
@@ -453,42 +457,78 @@ function test(name, callback) {
   tests.push({ name, callback });
 }
 
-test('content routes through a pre-gain analyser, normalizer, limiter, and output analyser', () => {
+test('content routes through analyser, normalizer, compressor, gain, limiter, and output analyser', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content);
 
-  content.applyState(100, true);
+  content.applyState(100, true, false);
 
   const context = content.audioContext;
   const source = context.nodes.find((node) => node.type === 'source');
   const analyser = content.inputAnalyser;
-  const gain = content.gain;
   const normalizer = content.normalizer;
+  const compressor = content.compressor;
+  const gain = content.gain;
   const limiter = content.limiter;
   const outputAnalyser = content.outputAnalyser;
 
   assert.equal(source.player, player);
   assert.deepEqual(source.connections, [analyser]);
-  assert.deepEqual(analyser.connections, [gain]);
-  assert.deepEqual(gain.connections, [normalizer]);
-  assert.deepEqual(normalizer.connections, [limiter]);
+  assert.deepEqual(analyser.connections, [normalizer]);
+  assert.deepEqual(normalizer.connections, [compressor]);
+  assert.deepEqual(compressor.connections, [gain]);
+  assert.deepEqual(gain.connections, [limiter]);
   assert.deepEqual(limiter.connections, [outputAnalyser]);
   assert.deepEqual(outputAnalyser.connections, [context.destination]);
   assert.equal(context.nodes.filter((node) => node.type === 'analyser').length, 2);
-  assert.equal(context.nodes.filter((node) => node.type === 'compressor').length, 1);
+  assert.equal(context.nodes.filter((node) => node.type === 'compressor').length, 2);
   assert.equal(analyser.fftSize, 2048);
   assert.equal(outputAnalyser.fftSize, 2048);
-  assert.ok(limiter.threshold.value >= -3 && limiter.threshold.value <= -1.5);
-  assert.ok(limiter.ratio.value >= 10);
-  assert.ok(limiter.attack.value > 0 && limiter.attack.value <= 0.005);
+  assert.equal(limiter.threshold.value, -0.5);
+  assert.equal(limiter.knee.value, 0);
+  assert.equal(limiter.ratio.value, 20);
+  assert.equal(limiter.attack.value, 0.003);
+  assert.equal(limiter.release.value, 0.08);
+  assert.equal(compressor.threshold.value, 0);
+  assert.equal(compressor.knee.value, 0);
+  assert.equal(compressor.ratio.value, 1);
   assert.equal(content.routed.has(player), true);
   assert.notEqual(content.loudnessTimer, 0);
+});
+
+test('content bypasses the compressor when Normalize is off and activates it when on', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+
+  content.applyState(100, false, false);
+  assert.equal(content.audioContext, undefined);
+
+  content.applyState(100, false, true);
+  const compressor = content.compressor;
+  assert.equal(compressor.threshold.value, -24);
+  assert.equal(compressor.knee.value, 12);
+  assert.equal(compressor.ratio.value, 6);
+  assert.equal(compressor.attack.value, 0.01);
+  assert.equal(compressor.release.value, 0.25);
+
+  content.applyState(100, false, false);
+  assert.equal(compressor.threshold.value, 0);
+  assert.equal(compressor.knee.value, 0);
+  assert.equal(compressor.ratio.value, 1);
+
+  content.applyState(100, true, true);
+  assert.equal(compressor.ratio.value, 6);
+  assert.equal(content.gain.gain.value, 2.5);
+
+  content.applyState(100, true, false);
+  assert.equal(compressor.ratio.value, 1);
+  assert.equal(content.gain.gain.value, 1);
 });
 
 test('content output meter reports unclamped float peaks and detects clipping', () => {
   const { content } = loadContent();
   addPlayingPlayer(content);
-  content.applyState(100, true);
+  content.applyState(100, true, false);
   const port = content.connectMeterPort();
 
   const samples = new Float32Array(content.outputAnalyser.fftSize);
@@ -508,7 +548,7 @@ test('content output meter reports unclamped float peaks and detects clipping', 
 test('content meter timer runs only while ports and playback are live', () => {
   const { content, timers } = loadContent();
   const player = addPlayingPlayer(content);
-  content.applyState(100, false);
+  content.applyState(100, false, false);
 
   content.connectMeterPort('other');
   assert.equal(content.meterPorts.size, 0);
@@ -556,7 +596,7 @@ test('content meter timer runs only while ports and playback are live', () => {
 test('content meters same-origin playback at manual 100% without reloading or loudness polling', () => {
   const { content, timers, sent } = loadContent();
   const player = addPlayingPlayer(content, 'https://site.example/video.mp4', { time: 42 });
-  content.applyState(100, false);
+  content.applyState(100, false, false);
   assert.equal(content.audioContext, undefined);
 
   content.connectMeterPort();
@@ -583,7 +623,7 @@ test('content meters same-origin playback at manual 100% without reloading or lo
 test('content leaves cross-origin non-CORS media untouched at manual 100% while metering', () => {
   const { content, timers, sent } = loadContent();
   const player = addPlayingPlayer(content, 'https://cdn.example/video.mp4', { time: 42 });
-  content.applyState(100, false);
+  content.applyState(100, false, false);
 
   content.connectMeterPort();
   assert.equal(player.loadCalls, 0);
@@ -602,62 +642,163 @@ test('content leaves cross-origin non-CORS media untouched at manual 100% while 
   assert.equal(status.suspended, false);
 });
 
-test('content auto gain boosts quiet audio, attenuates loud audio, and caps at 600%', () => {
+test('content Auto peak maximizer boosts quiet audio immediately and caps at 600%', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content);
-  content.applyState(100, true);
+  content.applyState(100, true, false);
   assert.ok(content.loudnessTimer);
   assert.equal(player.paused, false);
 
   setAnalyserDb(content.inputAnalyser, -40);
   content.sampleLoudness();
+  assert.equal(content.autoInitialized, true);
+  assert.ok(Math.abs(content.trackedPeak - 0.01) < 1e-9);
   assert.equal(content.normalizerGain, 6);
   assert.equal(content.normalizer.gain.value, 6);
   assert.equal(content.gain.gain.value, 1);
-  assert.equal(content.gain.gain.events.length, 0);
-  assert.equal(lastTargetEvent(content.normalizer).constant, 0.9);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.25);
 
-  setAnalyserDb(content.inputAnalyser, -3);
-  content.sampleLoudness();
-  assert.equal(content.normalizerGain, 0.25);
-  assert.equal(content.normalizer.gain.value, 0.25);
-  assert.equal(lastTargetEvent(content.normalizer).constant, 0.1);
-
-  setAnalyserDb(content.inputAnalyser, -35);
-  content.sampleLoudness();
-  assert.ok(content.normalizerGain > 0.25 && content.normalizerGain <= 6);
-  assert.equal(lastTargetEvent(content.normalizer).constant, 0.9);
-
-  for (let db = -44; db < -20; db += 1) {
-    setAnalyserDb(content.inputAnalyser, db);
-    content.sampleLoudness();
-    assert.ok(content.normalizerGain <= 6);
-  }
-});
-
-test('content auto gate holds through silence and the deadband avoids jitter', () => {
-  const { content } = loadContent();
-  addPlayingPlayer(content);
-  content.applyState(100, true);
-
-  const normalizer = content.normalizer;
+  const tracked = content.trackedPeak;
+  const eventCount = content.normalizer.gain.events.length;
   setAnalyserDb(content.inputAnalyser, -60);
   content.sampleLoudness();
-  assert.equal(content.normalizerGain, 1);
-  assert.equal(normalizer.gain.value, 1);
-
-  const eventCount = normalizer.gain.events.length;
-  setAnalyserDb(content.inputAnalyser, -16);
-  content.sampleLoudness();
-  assert.equal(content.normalizerGain, 1);
-  assert.equal(normalizer.gain.events.length, eventCount);
+  assert.equal(content.trackedPeak, tracked);
+  assert.equal(content.normalizerGain, 6);
+  assert.equal(content.normalizer.gain.events.length, eventCount);
 });
 
-test('content loudness polling runs only while playing and loudness is enabled', () => {
+test('content Auto maximizer attacks loud bursts fast and preserves wide dynamic range', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(100, true, false);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 6);
+
+  content.audioContext.currentTime = 0.04;
+  setAnalyserDb(content.inputAnalyser, -6);
+  content.sampleLoudness();
+  const loudPeak = 10 ** (-6 / 20);
+  assert.ok(Math.abs(content.trackedPeak - loudPeak) < 1e-6);
+  assert.ok(Math.abs(content.normalizerGain - 1 / loudPeak) < 1e-6);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.045);
+  const loudOutput = loudPeak * content.normalizerGain;
+  assert.ok(Math.abs(loudOutput - 1) < 1e-6);
+
+  content.audioContext.currentTime = 0.08;
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  const quietOutput = 0.01 * content.normalizerGain;
+  assert.ok(Math.abs(content.normalizerGain - 1 / loudPeak) < 1e-6);
+  assert.ok(
+    quietOutput < loudOutput / 20,
+    `quiet output ${quietOutput} should stay far below ${loudOutput}`,
+  );
+
+  content.audioContext.currentTime = 5;
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.ok(content.normalizerGain > 2);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.25);
+});
+
+test('content Auto peak tracker smooths micro-overshoots, snaps loud jumps, and holds peaks', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(100, true, false);
+
+  content.audioContext.currentTime = 0.04;
+  setAnalyserDb(content.inputAnalyser, -20);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 6);
+
+  const basePeak = content.trackedPeak;
+  content.audioContext.currentTime = 0.08;
+  setAnalyserDb(content.inputAnalyser, -19);
+  content.sampleLoudness();
+  const microPeak = 10 ** (-19 / 20);
+  assert.ok(content.trackedPeak > basePeak);
+  assert.ok(content.trackedPeak < microPeak);
+  assert.equal(content.normalizerGain, 6);
+
+  content.audioContext.currentTime = 0.12;
+  setAnalyserDb(content.inputAnalyser, -6);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.trackedPeak - 10 ** (-6 / 20)) < 1e-6);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.045);
+
+  const heldPeak = content.trackedPeak;
+  content.audioContext.currentTime = 3.9;
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.equal(content.trackedPeak, heldPeak);
+
+  content.audioContext.currentTime = 4.2;
+  content.sampleLoudness();
+  assert.ok(content.trackedPeak < heldPeak);
+  assert.ok(content.trackedPeak > heldPeak * 0.95);
+
+  content.audioContext.currentTime = 20;
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 6);
+});
+
+test('content Auto tracker resets on emptied media and fresh Auto engagement', () => {
+  const { content, document } = loadContent();
+  const player = addPlayingPlayer(content);
+  player.parentNode = document;
+  content.applyState(100, true, false);
+
+  setAnalyserDb(content.inputAnalyser, -12);
+  content.sampleLoudness();
+  assert.equal(content.autoInitialized, true);
+  assert.ok(content.trackedPeak > 0);
+
+  mediaEvent(player, 'emptied');
+  assert.equal(content.autoInitialized, false);
+  assert.equal(content.trackedPeak, 0);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.equal(content.autoInitialized, true);
+  assert.equal(content.normalizerGain, 6);
+
+  content.applyState(100, false, false);
+  content.applyState(100, true, false);
+  assert.equal(content.autoInitialized, false);
+  assert.equal(content.trackedPeak, 0);
+});
+
+test('content Auto peak release ignores paused gaps', () => {
+  const { content } = loadContent();
+  const player = addPlayingPlayer(content);
+  content.applyState(100, true, false);
+
+  setAnalyserDb(content.inputAnalyser, -20);
+  content.sampleLoudness();
+  const heldPeak = content.trackedPeak;
+  assert.ok(Math.abs(heldPeak - 0.1) < 1e-6);
+
+  player.paused = true;
+  content.audioContext.currentTime = 30;
+  content.refreshPlayers(true);
+  assert.equal(content.loudnessTimer, 0);
+
+  player.paused = false;
+  content.refreshPlayers(true);
+  assert.notEqual(content.loudnessTimer, 0);
+
+  setAnalyserDb(content.inputAnalyser, -40);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.trackedPeak - heldPeak) < 1e-6);
+});
+
+test('content loudness polling runs only while playing and a controller is active', () => {
   const { content, timers } = loadContent();
   const player = addPlayingPlayer(content);
 
-  content.applyState(100, true);
+  content.applyState(100, true, false);
   assert.notEqual(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 1);
 
@@ -680,238 +821,202 @@ test('content loudness polling runs only while playing and loudness is enabled',
   content.refreshPlayers(true);
   assert.notEqual(content.loudnessTimer, 0);
 
-  content.applyState(100, false);
+  content.applyState(100, false, true);
+  assert.notEqual(content.loudnessTimer, 0);
+
+  content.applyState(100, false, false);
   assert.equal(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 0);
 });
 
-test('content restores manual gain, including strict silence at 0%', () => {
-  const { content } = loadContent();
+test('content Manual mode is transparent at 100% and boosts without compression', () => {
+  const { content, timers } = loadContent();
   addPlayingPlayer(content);
-  content.applyState(100, true);
 
-  setAnalyserDb(content.inputAnalyser, -40);
-  content.sampleLoudness();
-  assert.equal(content.normalizer.gain.value, 6);
+  content.applyState(100, false, false);
+  assert.equal(content.audioContext, undefined);
 
-  content.applyState(100, false);
-  assert.equal(content.auto, false);
-  assert.equal(content.gain.gain.value, 1);
+  content.applyState(250, false, false);
+  assert.equal(content.gain.gain.value, 2.5);
   assert.equal(content.normalizer.gain.value, 1);
-  assert.equal(lastTargetEvent(content.normalizer).constant, 0.01);
+  assert.equal(content.compressor.ratio.value, 1);
+  assert.equal(content.loudnessTimer, 0);
 
-  content.applyState(0, false);
+  const normalizerEvents = content.normalizer.gain.events.length;
+  setAnalyserDb(content.inputAnalyser, -30);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 1);
+  assert.equal(content.normalizer.gain.events.length, normalizerEvents);
+  assert.ok(Math.abs(content.gain.gain.value * content.normalizer.gain.value - 2.5) < 1e-9);
+  assert.equal(timers.intervalCount(), 0);
+
+  content.applyState(0, false, false);
   assert.equal(content.gain.gain.value, 0);
   assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
   assert.equal(content.normalizer.gain.value, 1);
-
-  content.applyState(250, false);
-  assert.equal(content.gain.gain.value, 2.5);
-
-  content.applyState(0, false);
-  assert.equal(content.gain.gain.value, 0);
-  content.applyState(0, true);
-  assert.equal(content.gain.gain.value, 1);
-  assert.equal(content.normalizer.gain.value, 0.25);
-  content.applyState(0, false);
-  assert.equal(content.gain.gain.value, 0);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
 });
 
-test('content manual normalization narrows loudness swings and keeps higher levels louder', () => {
-  for (const levelValue of [200, 400, 600]) {
-    const quiet = manualMeasurement(levelValue, -36);
-    const loud = manualMeasurement(levelValue, -12);
-    const inputSwing = 24;
-    const outputSwing = quiet.outputDb - loud.outputDb;
+test('content Manual + Normalize equalizes quiet and loud audio and keeps levels distinct', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(100, false, true);
+  assert.equal(content.compressor.ratio.value, 6);
+  assert.notEqual(content.loudnessTimer, 0);
 
-    assert.ok(quiet.effective <= 6 + 1e-9, `${levelValue}% quiet gain exceeded 6x`);
-    assert.ok(loud.effective <= 6 + 1e-9, `${levelValue}% loud gain exceeded 6x`);
-    assert.ok(
-      outputSwing < inputSwing * 0.6,
-      `${levelValue}% reduced a ${inputSwing} dB swing only to ${outputSwing.toFixed(2)} dB`,
-    );
-    assert.ok(quiet.outputDb < loud.outputDb);
-  }
+  setAnalyserDb(content.inputAnalyser, -36);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.normalizerGain - 3) < 1e-9);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.7);
+  const quietOutputDb = -36 + 20 * Math.log10(content.normalizerGain);
 
-  const outputs = [200, 400, 600].map((levelValue) => manualMeasurement(levelValue, -22).outputDb);
+  setAnalyserDb(content.inputAnalyser, -6);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.normalizerGain - 10 ** (-12 / 20)) < 1e-6);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.1);
+  const loudOutputDb = -6 + 20 * Math.log10(content.normalizerGain);
+
+  assert.ok(
+    Math.abs(quietOutputDb - loudOutputDb) < 10,
+    `quiet ${quietOutputDb.toFixed(2)} dBFS and loud ${loudOutputDb.toFixed(2)} dBFS`,
+  );
+  assert.ok(Math.abs(loudOutputDb + 18) < 0.1);
+
+  const outputs = [200, 400, 600].map(
+    (levelValue) => measurement(levelValue, false, true, -20).outputDb,
+  );
   assert.ok(outputs[0] < outputs[1], `200% output ${outputs[0]} should be below 400%`);
   assert.ok(outputs[1] < outputs[2], `400% output ${outputs[1]} should be below 600%`);
 });
 
-test('content manual normalization attacks peaks quickly and releases lifts slowly', () => {
-  const { content } = loadContent();
+test('content Manual + Normalize gates below -45 dBFS and keeps 0% strict silence', () => {
+  const { content, timers } = loadContent();
   addPlayingPlayer(content);
-  content.applyState(200, false);
-
-  setAnalyserDb(content.inputAnalyser, -40);
-  content.sampleLoudness();
-  assert.equal(content.normalizerGain, 2.5);
-  assert.equal(lastTargetEvent(content.normalizer).constant, 0.9);
-
-  setAnalyserDb(content.inputAnalyser, -5);
-  content.sampleLoudness();
-  assert.ok(content.normalizerGain < 0.5);
-  assert.equal(lastTargetEvent(content.normalizer).constant, 0.1);
-
-  const eventCount = content.normalizer.gain.events.length;
-  setAnalyserDb(content.inputAnalyser, -7);
-  content.sampleLoudness();
-  assert.equal(content.normalizer.gain.events.length, eventCount);
-});
-
-test('content gates normalization below -45 dBFS even at 600%', () => {
-  const { content } = loadContent();
-  addPlayingPlayer(content);
-  content.applyState(600, false);
+  content.applyState(200, false, true);
 
   setAnalyserDb(content.inputAnalyser, -10);
   content.sampleLoudness();
-  assert.equal(content.normalizerGain, 0.25);
+  assert.ok(content.normalizerGain < 1);
 
   const eventCount = content.normalizer.gain.events.length;
   setAnalyserDb(content.inputAnalyser, -60);
   content.sampleLoudness();
-  assert.equal(content.normalizerGain, 0.25);
   assert.equal(content.normalizer.gain.events.length, eventCount);
 
-  setAnalyserDb(content.inputAnalyser, -44);
-  content.sampleLoudness();
-  assert.ok(content.normalizerGain > 0.25);
-  assert.ok(content.gain.gain.value * content.normalizer.gain.value <= 6 + 1e-9);
-});
-
-test('content leaves 0% silent and 100% transparent without idle polling', () => {
-  const { content, timers } = loadContent();
-  addPlayingPlayer(content);
-
-  content.applyState(300, false);
-  assert.equal(timers.intervalCount(), 1);
-
-  content.applyState(0, false);
+  content.applyState(0, false, true);
   assert.equal(content.gain.gain.value, 0);
   assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
   assert.equal(content.normalizer.gain.value, 1);
   assert.equal(content.loudnessTimer, 0);
   assert.equal(timers.intervalCount(), 0);
-
-  const gainEvents = content.gain.gain.events.length;
-  const normalizerEvents = content.normalizer.gain.events.length;
-  setAnalyserDb(content.inputAnalyser, -6);
-  content.sampleLoudness();
-  assert.equal(content.gain.gain.value, 0);
-  assert.equal(content.normalizer.gain.value, 1);
-  assert.equal(content.gain.gain.events.length, gainEvents);
-  assert.equal(content.normalizer.gain.events.length, normalizerEvents);
-
-  content.applyState(100, false);
-  assert.equal(content.gain.gain.value, 1);
-  assert.equal(content.normalizer.gain.value, 1);
-  assert.equal(content.loudnessTimer, 0);
-  assert.equal(timers.intervalCount(), 0);
 });
 
-test('content preserves effective gain across Manual and Auto handoffs', () => {
+test('content Auto + Normalize targets -12 dBFS and applies 2.5x makeup gain', () => {
   const { content } = loadContent();
-  const player = addPlayingPlayer(content, 'https://site.example/video.mp4', { time: 42 });
-  content.applyState(200, false);
-
-  setAnalyserDb(content.inputAnalyser, -24);
-  content.sampleLoudness();
-  const manualEffective = content.gain.gain.value * content.normalizer.gain.value;
-  assert.ok(manualEffective > 1);
-
-  content.applyState(100, true);
-  assert.equal(content.gain.gain.value, 1);
-  assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
-  assert.equal(content.normalizer.gain.events.at(-1).type, 'setValueAtTime');
-  assert.ok(Math.abs(content.normalizer.gain.value - manualEffective) < 1e-9);
-  assert.ok(
-    Math.abs(content.gain.gain.value * content.normalizer.gain.value - manualEffective) < 1e-9,
-  );
+  addPlayingPlayer(content);
+  content.applyState(100, true, true);
+  assert.equal(content.gain.gain.value, 2.5);
+  assert.equal(content.compressor.ratio.value, 6);
   assert.notEqual(content.loudnessTimer, 0);
 
-  content.applyState(250, false);
+  setAnalyserDb(content.inputAnalyser, -36);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.normalizerGain - 4) < 1e-9);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.7);
+
+  setAnalyserDb(content.inputAnalyser, -6);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.normalizerGain - 10 ** (-6 / 20)) < 1e-6);
+  assert.equal(lastTargetEvent(content.normalizer).constant, 0.1);
+  const preCompressorDb = -6 + 20 * Math.log10(content.normalizerGain);
+  assert.ok(Math.abs(preCompressorDb + 12) < 0.1);
   assert.equal(content.gain.gain.value, 2.5);
-  assert.equal(content.gain.gain.events.at(-1).type, 'setValueAtTime');
-  assert.equal(content.normalizer.gain.events.at(-1).type, 'setValueAtTime');
-  assert.ok(
-    Math.abs(content.gain.gain.value * content.normalizer.gain.value - manualEffective) < 1e-9,
-  );
-
-  content.applyState(100, false);
-  assert.equal(content.gain.gain.value, 1);
-  assert.equal(content.normalizer.gain.value, 1);
-  assert.equal(content.loudnessTimer, 0);
-  assert.equal(player.loadCalls, 0);
-  assert.equal(player.currentTime, 42);
-  assert.equal(player.playCalls, 0);
 });
 
-test('content clamps combined gain immediately when the slider rises', () => {
-  const { content } = loadContent();
+test('content leaves 0% silent in every mode and 100% inactive without Normalize', () => {
+  for (const normalize of [false, true]) {
+    const { content, timers } = loadContent();
+    addPlayingPlayer(content);
+    content.applyState(0, false, normalize);
+
+    assert.equal(content.gain.gain.value, 0);
+    assert.equal(content.normalizer.gain.value, 1);
+    assert.equal(content.loudnessTimer, 0);
+    assert.equal(timers.intervalCount(), 0);
+
+    const gainEvents = content.gain.gain.events.length;
+    setAnalyserDb(content.inputAnalyser, -6);
+    content.sampleLoudness();
+    assert.equal(content.gain.gain.value, 0);
+    assert.equal(content.gain.gain.events.length, gainEvents);
+  }
+
+  const { content, timers } = loadContent();
   addPlayingPlayer(content);
-  content.applyState(200, false);
-
-  setAnalyserDb(content.inputAnalyser, -40);
-  content.sampleLoudness();
-  assert.equal(content.normalizerGain, 2.5);
-  assert.equal(content.gain.gain.value * content.normalizer.gain.value, 5);
-
-  content.applyState(600, false);
-  assert.equal(content.gain.gain.value, 6);
-  assert.equal(content.normalizer.gain.value, 1);
-  assert.equal(content.normalizer.gain.events.at(-1).type, 'setValueAtTime');
-  assert.equal(content.gain.gain.value * content.normalizer.gain.value, 6);
-
-  setAnalyserDb(content.inputAnalyser, -10);
-  content.sampleLoudness();
-  assert.ok(content.gain.gain.value * content.normalizer.gain.value <= 6 + 1e-9);
+  content.applyState(100, false, false);
+  assert.equal(content.audioContext, undefined);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
 });
 
-test('content mode switches never reload a routed player or reset currentTime', () => {
+test('content 100% + Normalize activates routing, CORS, and suspended reporting', () => {
+  const sameOrigin = loadContent();
+  const player = addPlayingPlayer(sameOrigin.content);
+  sameOrigin.content.applyState(100, false, true);
+  assert.ok(sameOrigin.content.audioContext);
+  assert.equal(sameOrigin.content.routed.has(player), true);
+  assert.notEqual(sameOrigin.content.loudnessTimer, 0);
+
+  const crossOrigin = loadContent();
+  const remote = addPlayingPlayer(crossOrigin.content, 'https://cdn.example/video.mp4', {
+    time: 30,
+  });
+  crossOrigin.content.applyState(100, false, true);
+  assert.equal(remote.loadCalls, 1);
+  assert.equal(remote.crossOrigin, 'use-credentials');
+  assert.equal(crossOrigin.content.reloading.has(remote), true);
+
+  const suspended = loadContent();
+  addPlayingPlayer(suspended.content);
+  suspended.content.applyState(100, false, true);
+  suspended.content.audioContext.state = 'suspended';
+  suspended.content.refreshPlayers(true);
+  const status = suspended.sent.filter((message) => message.type === 'frame-status').at(-1);
+  assert.equal(status.suspended, true);
+});
+
+test('content switches among all four modes without reloading or resetting playback', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content, 'https://site.example/video.mp4', { time: 42 });
 
-  content.applyState(100, true);
-  assert.equal(content.routed.has(player), true);
-  assert.equal(player.loadCalls, 0);
-  assert.equal(player.currentTime, 42);
+  content.applyState(200, false, false);
+  content.applyState(100, true, false);
+  setAnalyserDb(content.inputAnalyser, -30);
+  content.sampleLoudness();
+  assert.equal(content.normalizerGain, 6);
 
-  content.applyState(100, false);
-  content.applyState(100, true);
-  content.applyState(250, true);
-  content.applyState(250, false);
-  content.applyState(100, true);
+  content.applyState(100, true, true);
+  assert.equal(content.gain.gain.value, 2.5);
+  setAnalyserDb(content.inputAnalyser, -36);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.normalizerGain - 4) < 1e-9);
+
+  content.applyState(100, false, true);
+  assert.equal(content.gain.gain.value, 1);
+  content.sampleLoudness();
+  assert.ok(Math.abs(content.normalizerGain - 3) < 1e-9);
+
+  content.applyState(250, false, false);
+  assert.equal(content.gain.gain.value, 2.5);
+  assert.equal(content.normalizerGain, 1);
+  assert.equal(content.normalizer.gain.value, 1);
+  assert.equal(content.compressor.ratio.value, 1);
 
   assert.equal(player.loadCalls, 0);
   assert.equal(player.currentTime, 42);
   assert.equal(player.playCalls, 0);
-});
-
-test('content enables CORS for Auto once and later mode switches do not reload', () => {
-  const { content, timers } = loadContent();
-  const player = addPlayingPlayer(content, 'https://cdn.example/video.mp4', { time: 30 });
-  player.seekable = new FakeTimeRanges();
-
-  content.applyState(100, true);
-  assert.equal(player.loadCalls, 1);
-  assert.equal(player.crossOrigin, 'use-credentials');
-  assert.equal(content.reloading.has(player), true);
-
-  player.readyState = 2;
-  player.seekable = new FakeTimeRanges([[0, 60]]);
-  mediaEvent(player, 'loadedmetadata');
-  assert.equal(player.currentTime, 30);
-  assert.equal(content.reloading.has(player), false);
-  assert.equal(content.routed.has(player), true);
-
-  content.applyState(100, false);
-  content.applyState(100, true);
-  content.applyState(0, false);
-
-  assert.equal(player.loadCalls, 1);
-  assert.equal(player.currentTime, 30);
-  timers.runAll();
+  assert.equal(content.audioContext.state, 'running');
 });
 
 test('restores a delayed seekable range after loadeddata', () => {
@@ -1273,28 +1378,46 @@ async function getState(listeners, tabId, sender = {}) {
   return { ...response };
 }
 
-test('background persists and hydrates Auto state with retained CORS', async () => {
+test('background persists and hydrates Auto and Normalize state with retained CORS', async () => {
   const { storage, listeners, badges } = loadBackground();
   await settle();
 
-  await listeners.message({ type: 'set-state', tabId: 5, level: 100, auto: true }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 5, level: 100, auto: true, normalize: false },
+    {},
+  );
   assert.deepEqual(storage.tabLevels, {});
   assert.deepEqual(storage.autoTabs, [5]);
+  assert.deepEqual(storage.normalizeTabs, []);
   assert.deepEqual(storage.corsTabs, [5]);
   assert.equal(badges.get(5).text, 'AUTO');
   assert.equal(badges.get(5).background, '#2456a3');
 
   let state = await getState(listeners, 5);
-  assert.deepEqual(state, { level: 100, auto: true });
+  assert.deepEqual(state, { level: 100, auto: true, normalize: false });
+
+  await listeners.message(
+    { type: 'set-state', tabId: 5, level: 100, auto: false, normalize: true },
+    {},
+  );
+  assert.deepEqual(storage.autoTabs, []);
+  assert.deepEqual(storage.normalizeTabs, [5]);
+  assert.deepEqual(storage.corsTabs, [5]);
+  assert.equal(badges.get(5).text, 'NORM');
+  state = await getState(listeners, 5);
+  assert.deepEqual(state, { level: 100, auto: false, normalize: true });
 
   await listeners.message({ type: 'get-level' }, { tab: { id: 5 }, frameId: 0 });
   assert.deepEqual(storage.corsTabs, [5]);
-  assert.equal(badges.get(5).text, 'AUTO');
+  assert.equal(badges.get(5).text, 'NORM');
   let headers = await headerValues(listeners, 5);
   assert.equal(headers['access-control-allow-origin'], 'https://site.example');
 
-  await listeners.message({ type: 'set-state', tabId: 5, level: 100, auto: false }, {});
-  assert.deepEqual(storage.autoTabs, []);
+  await listeners.message(
+    { type: 'set-state', tabId: 5, level: 100, auto: false, normalize: false },
+    {},
+  );
+  assert.deepEqual(storage.normalizeTabs, []);
   assert.deepEqual(storage.corsTabs, [5]);
   assert.equal(badges.get(5).text, '');
   headers = await headerValues(listeners, 5);
@@ -1305,77 +1428,148 @@ test('background persists and hydrates Auto state with retained CORS', async () 
   headers = await headerValues(listeners, 5);
   assert.equal(headers['access-control-allow-origin'], undefined);
 
-  const restored = loadBackground({ tabLevels: {}, autoTabs: [7], corsTabs: [7] });
+  const restored = loadBackground({
+    tabLevels: {},
+    autoTabs: [],
+    normalizeTabs: [7],
+    corsTabs: [7],
+  });
   await settle();
   state = await getState(restored.listeners, 7);
-  assert.deepEqual(state, { level: 100, auto: true });
+  assert.deepEqual(state, { level: 100, auto: false, normalize: true });
   headers = await headerValues(restored.listeners, 7);
   assert.equal(headers['access-control-allow-origin'], 'https://site.example');
   await restored.listeners.message({ type: 'get-level' }, { tab: { id: 7 }, frameId: 0 });
   assert.deepEqual(restored.storage.corsTabs, [7]);
+  assert.equal(restored.badges.get(7).text, 'NORM');
 
-  const autoOnly = loadBackground({ tabLevels: {}, autoTabs: [8], corsTabs: [] });
+  const normalizeOnly = loadBackground({ tabLevels: {}, normalizeTabs: [8], corsTabs: [] });
   await settle();
-  headers = await headerValues(autoOnly.listeners, 8);
+  headers = await headerValues(normalizeOnly.listeners, 8);
   assert.equal(headers['access-control-allow-origin'], 'https://site.example');
 });
 
-test('background keeps manual level while Auto is on and broadcasts changes', async () => {
+test('background keeps manual level while Auto and Normalize toggle and broadcasts changes', async () => {
   const { storage, listeners, badges, tabMessages, runtimeMessages } = loadBackground();
   await settle();
 
-  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: false }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 250, auto: false, normalize: false },
+    {},
+  );
   assert.equal(storage.tabLevels['9'], 250);
   assert.equal(badges.get(9).text, '250%');
 
-  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: true }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 250, auto: false, normalize: true },
+    {},
+  );
+  assert.equal(storage.tabLevels['9'], 250);
+  assert.deepEqual(storage.normalizeTabs, [9]);
+  assert.equal(badges.get(9).text, '250%');
+  assert.deepEqual(tabMessages.at(-1), {
+    tabId: 9,
+    message: { type: 'state-changed', level: 250, auto: false, normalize: true },
+  });
+  assert.deepEqual(runtimeMessages.at(-1), {
+    type: 'state-changed',
+    tabId: 9,
+    level: 250,
+    auto: false,
+    normalize: true,
+  });
+
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 250, auto: true, normalize: true },
+    {},
+  );
   assert.equal(storage.tabLevels['9'], 250);
   assert.deepEqual(storage.autoTabs, [9]);
   assert.equal(badges.get(9).text, 'AUTO');
   assert.deepEqual(tabMessages.at(-1), {
     tabId: 9,
-    message: { type: 'state-changed', level: 250, auto: true },
+    message: { type: 'state-changed', level: 250, auto: true, normalize: true },
   });
   assert.deepEqual(runtimeMessages.at(-1), {
     type: 'state-changed',
     tabId: 9,
     level: 250,
     auto: true,
+    normalize: true,
   });
 
   const broadcastCount = runtimeMessages.length;
-  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: true }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 250, auto: true, normalize: true },
+    {},
+  );
   assert.equal(runtimeMessages.length, broadcastCount);
 
-  await listeners.message({ type: 'set-state', tabId: 9, level: 250, auto: false }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 250, auto: false, normalize: false },
+    {},
+  );
   assert.deepEqual(storage.autoTabs, []);
+  assert.deepEqual(storage.normalizeTabs, []);
   assert.equal(storage.tabLevels['9'], 250);
   assert.equal(badges.get(9).text, '250%');
 
-  await listeners.message({ type: 'set-state', tabId: 9, level: 0, auto: false }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 100, auto: false, normalize: true },
+    {},
+  );
+  assert.deepEqual(storage.tabLevels, {});
+  assert.deepEqual(storage.normalizeTabs, [9]);
+  assert.equal(badges.get(9).text, 'NORM');
+  assert.deepEqual(await getState(listeners, 9), {
+    level: 100,
+    auto: false,
+    normalize: true,
+  });
+
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 0, auto: false, normalize: false },
+    {},
+  );
   assert.equal(storage.tabLevels['9'], 0);
   assert.equal(badges.get(9).text, '0%');
-  assert.deepEqual(await getState(listeners, 9), { level: 0, auto: false });
+  assert.deepEqual(await getState(listeners, 9), {
+    level: 0,
+    auto: false,
+    normalize: false,
+  });
 
-  await listeners.message({ type: 'set-state', tabId: 9, level: 100, auto: false }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 9, level: 100, auto: false, normalize: false },
+    {},
+  );
   assert.deepEqual(storage.tabLevels, {});
   assert.equal(badges.get(9).text, '');
 });
 
-test('background removes level, Auto, and CORS state when a tab closes', async () => {
+test('background removes level, Auto, Normalize, and CORS state when a tab closes', async () => {
   const { storage, listeners } = loadBackground();
   await settle();
 
-  await listeners.message({ type: 'set-state', tabId: 10, level: 300, auto: true }, {});
+  await listeners.message(
+    { type: 'set-state', tabId: 10, level: 300, auto: true, normalize: true },
+    {},
+  );
   assert.equal(storage.tabLevels['10'], 300);
   assert.deepEqual(storage.autoTabs, [10]);
+  assert.deepEqual(storage.normalizeTabs, [10]);
   assert.deepEqual(storage.corsTabs, [10]);
 
   await listeners.tabRemoved(10);
   assert.deepEqual(storage.tabLevels, {});
   assert.deepEqual(storage.autoTabs, []);
+  assert.deepEqual(storage.normalizeTabs, []);
   assert.deepEqual(storage.corsTabs, []);
-  assert.deepEqual(await getState(listeners, 10), { level: 100, auto: false });
+  assert.deepEqual(await getState(listeners, 10), {
+    level: 100,
+    auto: false,
+    normalize: false,
+  });
   const headers = await headerValues(listeners, 10);
   assert.equal(headers['access-control-allow-origin'], undefined);
 });
@@ -1688,7 +1882,7 @@ class FakeInput extends FakeElement {
 
 function loadPopup({
   tab = { id: 1, windowId: 1 },
-  state = { level: 100, auto: false },
+  state = { level: 100, auto: false, normalize: false },
   restricted = false,
   sidebar = false,
   manifest = testManifest(),
@@ -1697,6 +1891,7 @@ function loadPopup({
   const elements = {
     level: new FakeInput('level'),
     auto: new FakeElement('auto', 'button'),
+    normalize: new FakeElement('normalize', 'button'),
     value: new FakeElement('value', 'output'),
     reset: new FakeElement('reset', 'button'),
     status: new FakeElement('status', 'span'),
@@ -1725,7 +1920,11 @@ function loadPopup({
   const pendingGetLevel = [];
   let currentManifest = structuredClone(manifest);
   let currentUpdateStatus = { ...updateStatus };
-  let currentState = { level: state.level, auto: state.auto };
+  let currentState = {
+    level: state.level,
+    auto: state.auto,
+    normalize: state.normalize === true,
+  };
   let restrictedPage = restricted;
   let deferState = false;
 
@@ -1796,7 +1995,11 @@ function loadPopup({
             return { ...currentState };
           }
           if (message.type === 'set-state') {
-            currentState = { level: message.level, auto: message.auto };
+            currentState = {
+              level: message.level,
+              auto: message.auto,
+              normalize: message.normalize,
+            };
             return { ...currentState };
           }
           return undefined;
@@ -1851,8 +2054,8 @@ function loadPopup({
     setUpdateStatus(value) {
       currentUpdateStatus = { ...value };
     },
-    setState(level, auto) {
-      currentState = { level, auto };
+    setState(level, auto, normalize = false) {
+      currentState = { level, auto, normalize };
     },
     setRestricted(value) {
       restrictedPage = value;
@@ -1860,11 +2063,11 @@ function loadPopup({
     setDefer(value) {
       deferState = value;
     },
-    resolveGetLevel(tabId, level, auto) {
+    resolveGetLevel(tabId, level, auto, normalize = false) {
       const index = pendingGetLevel.findIndex((entry) => entry.tabId === tabId);
       if (index < 0) return false;
       const [entry] = pendingGetLevel.splice(index, 1);
-      entry.resolve({ level, auto });
+      entry.resolve({ level, auto, normalize });
       return true;
     },
     tickFrame(now = 0) {
@@ -1968,7 +2171,7 @@ test('popup syncs Auto and level from cross-view broadcasts', async () => {
   assert.equal(elements.value.value, '100%');
 
   listeners.runtimeMessage(
-    { type: 'state-changed', tabId: 1, level: 300, auto: true },
+    { type: 'state-changed', tabId: 1, level: 300, auto: true, normalize: false },
     {},
   );
   assert.equal(elements.level.value, '300');
@@ -1977,14 +2180,14 @@ test('popup syncs Auto and level from cross-view broadcasts', async () => {
   assert.equal(elements.auto.getAttribute('aria-pressed'), 'true');
 
   listeners.runtimeMessage(
-    { type: 'state-changed', tabId: 99, level: 50, auto: false },
+    { type: 'state-changed', tabId: 99, level: 50, auto: false, normalize: false },
     {},
   );
   assert.equal(elements.level.value, '300');
   assert.equal(elements.value.value, 'Auto');
 
   listeners.runtimeMessage(
-    { type: 'state-changed', tabId: 1, level: 300, auto: false },
+    { type: 'state-changed', tabId: 1, level: 300, auto: false, normalize: false },
     {},
   );
   assert.equal(elements.level.disabled, false);
@@ -2040,6 +2243,138 @@ test('popup re-syncs state on tab switches and reloads', async () => {
   listeners.activated({ tabId: 3, windowId: 2 });
   await settle();
   assert.equal(sent.filter((message) => message.type === 'get-level').length, getLevelCount);
+});
+
+test('popup markup places Normalize beside Auto and status on its own row', () => {
+  const html = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+
+  assert.match(html, /id="auto"[\s\S]*id="normalize"[\s\S]*id="reset"/);
+  assert.match(html, /id="normalize"[^>]*aria-pressed="false"/);
+  assert.match(html, /id="status"[^>]*role="status"/);
+  assert.match(html, /\.controls\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(html, /#pin\s*\{[^}]*margin-left:\s*auto/);
+  assert.match(html, /#status:empty\s*\{\s*display:\s*none/);
+});
+
+test('popup Normalize toggle keeps the manual slider usable and resets all state', async () => {
+  const popup = await loadPopupReady({
+    state: { level: 100, auto: false, normalize: true },
+  });
+  const { elements, listeners, sent } = popup;
+
+  assert.equal(elements.normalize.getAttribute('aria-pressed'), 'true');
+  assert.equal(elements.normalize.disabled, false);
+  assert.equal(elements.level.hidden, false);
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.value.value, '100%');
+  assert.equal(elements.reset.disabled, false);
+
+  elements.normalize.emit('click');
+  await settle();
+  let setState = sent.filter((message) => message.type === 'set-state').at(-1);
+  assert.deepEqual(
+    { level: setState.level, auto: setState.auto, normalize: setState.normalize },
+    { level: 100, auto: false, normalize: false },
+  );
+  assert.equal(elements.normalize.getAttribute('aria-pressed'), 'false');
+  assert.equal(elements.reset.disabled, true);
+
+  elements.auto.emit('click');
+  await settle();
+  setState = sent.filter((message) => message.type === 'set-state').at(-1);
+  assert.deepEqual(
+    { level: setState.level, auto: setState.auto, normalize: setState.normalize },
+    { level: 100, auto: true, normalize: false },
+  );
+  assert.equal(elements.level.hidden, true);
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 50, auto: false, normalize: true },
+    {},
+  );
+  assert.equal(elements.level.hidden, false);
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.level.value, '50');
+  assert.equal(elements.normalize.getAttribute('aria-pressed'), 'true');
+  assert.equal(elements.reset.disabled, false);
+
+  elements.reset.emit('click');
+  await settle();
+  setState = sent.filter((message) => message.type === 'set-state').at(-1);
+  assert.deepEqual(
+    { level: setState.level, auto: setState.auto, normalize: setState.normalize },
+    { level: 100, auto: false, normalize: false },
+  );
+  assert.equal(elements.normalize.getAttribute('aria-pressed'), 'false');
+  assert.equal(elements.level.hidden, false);
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.reset.disabled, true);
+});
+
+test('popup treats Normalize as active processing and syncs it from broadcasts', async () => {
+  const popup = await loadPopupReady({
+    state: { level: 100, auto: false, normalize: true },
+  });
+  const { elements, listeners } = popup;
+  const sender = { tab: { id: 1 }, frameId: 0 };
+
+  elements.normalize.setAttribute('aria-pressed', 'true');
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 0,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: true,
+    },
+    sender,
+  );
+  assert.equal(elements.status.textContent, 'Click the player to enable audio processing.');
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 100, auto: false, normalize: false },
+    {},
+  );
+  assert.equal(elements.normalize.getAttribute('aria-pressed'), 'false');
+  assert.equal(elements.status.textContent, 'Click the player to enable live metering.');
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 100, auto: false, normalize: true },
+    {},
+  );
+  assert.equal(elements.normalize.getAttribute('aria-pressed'), 'true');
+  assert.equal(elements.reset.disabled, false);
+  assert.equal(elements.status.textContent, 'Click the player to enable audio processing.');
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 0,
+      unroutedCors: 1,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    sender,
+  );
+  assert.equal(elements.status.textContent, '');
+});
+
+test('popup disables Normalize alongside Auto and Reset on restricted pages', async () => {
+  const popup = await loadPopupReady({
+    state: { level: 100, auto: false, normalize: true },
+    restricted: true,
+  });
+  const { elements } = popup;
+
+  assert.equal(elements.normalize.disabled, true);
+  assert.equal(elements.auto.disabled, true);
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.reset.disabled, true);
+  assert.equal(elements.status.textContent, 'Unavailable on this page.');
 });
 
 test('popup renders version and an up-to-date footer immediately on load', async () => {
@@ -2140,7 +2475,7 @@ test('popup hides the manual slider in Auto mode without losing its value or the
   assert.equal(elements.meter.hidden, false);
 
   listeners.runtimeMessage(
-    { type: 'state-changed', tabId: 1, level: 250, auto: true },
+    { type: 'state-changed', tabId: 1, level: 250, auto: true, normalize: false },
     {},
   );
   assert.equal(elements.level.hidden, true);
@@ -2300,7 +2635,7 @@ test('popup shows unboosted metering hints for suspended and cross-origin audio'
   assert.equal(elements.status.textContent, 'Adjust volume to meter cross-origin audio.');
 
   listeners.runtimeMessage(
-    { type: 'state-changed', tabId: 1, level: 200, auto: false },
+    { type: 'state-changed', tabId: 1, level: 200, auto: false, normalize: false },
     {},
   );
   assert.equal(elements.status.textContent, '');
@@ -2387,6 +2722,11 @@ test('popup resets meter state on rapid tab switches and ignores stale responses
   connections[0].emitMessage({ peak: 1 });
   popup.tickFrame(100);
   assert.equal(meterPercent(elements.meterFill), 0);
+});
+
+test('manifest version is 2.4.0', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, '2.4.0');
 });
 
 async function main() {
