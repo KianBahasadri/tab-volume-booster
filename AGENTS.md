@@ -10,7 +10,7 @@ A standalone Firefox Manifest V3 extension for adjusting the volume of compatibl
   - **Prefer stdlib and existing dependencies:** Do not introduce a new package for something solvable in under 50 lines of straightforward code.
   - **Flat and explicit over clever:** Use plain functions, direct control flow, and concrete types. Do not create wrappers, factories, or interfaces that only have one implementation.
   - **No speculative extensibility:** Do not add config flags, plugin hooks, or abstraction layers for hypothetical future use cases.
-- Keep the extension self-contained at the repo root with zero external dependencies, zero build step, zero external network requests, and minimal Firefox permissions.
+- Keep the extension self-contained at the repo root with zero external dependencies, zero build step, zero external network requests, and minimal Firefox permissions. The sole exception is the cached, read-only `GET` of the extension's own `update_url` (`updates.json`) used to display update status; no telemetry, analytics, or any other endpoint is allowed.
 - **Bump the version on every extension change:** Any change to a packaged file (`manifest.json`, `background.js`, `content.js`, `popup.html`, `popup.js`, `icon.svg`) must bump `"version"` in `manifest.json` (patch for bug fixes/tweaks, minor for new features) so `.github/workflows/release.yml` publishes a signed release automatically.
 - Commit and push changes to the remote branch when a major change is completed.
 

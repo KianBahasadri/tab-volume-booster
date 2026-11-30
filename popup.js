@@ -17,6 +17,15 @@ const meterFill = document.getElementById('meterFill');
 const meterPeak = document.getElementById('meterPeak');
 const clipElement = document.getElementById('clip');
 const pinButton = document.getElementById('pin');
+const repoLink = document.getElementById('repoLink');
+const versionStatus = document.getElementById('versionStatus');
+const versionLabel = document.getElementById('versionLabel');
+const statusIconOk = document.getElementById('statusIconOk');
+const statusIconUpdate = document.getElementById('statusIconUpdate');
+const statusIconUnknown = document.getElementById('statusIconUnknown');
+const manifest = browser.runtime.getManifest();
+const extensionVersion = manifest.version;
+const homepageUrl = typeof manifest.homepage_url === 'string' ? manifest.homepage_url : '';
 const frameStatuses = new Map();
 const framePorts = new Map();
 const framePeaks = new Map();
@@ -36,6 +45,9 @@ let clipUntil = 0;
 if (inSidebar) document.body.classList.add('sidebar');
 pinButton.textContent = inSidebar ? 'Unpin' : 'Pin';
 pinButton.title = inSidebar ? 'Close the sidebar' : 'Open in the sidebar';
+versionLabel.textContent = `v${extensionVersion}`;
+if (homepageUrl) repoLink.setAttribute('href', homepageUrl);
+renderUpdateStatus('checking');
 
 function dbToPercent(db) {
   const clamped = Math.max(meterMinDb, Math.min(0, db));
@@ -45,6 +57,43 @@ function dbToPercent(db) {
 function amplitudeToPercent(amplitude) {
   if (amplitude <= 0) return 0;
   return dbToPercent(20 * Math.log10(amplitude));
+}
+
+function renderUpdateStatus(status, latestVersion) {
+  const latest = typeof latestVersion === 'string' ? latestVersion : '';
+  let message = 'Could not check for updates';
+  let activeIcon = statusIconUnknown;
+  let href = '';
+
+  if (status === 'checking') {
+    message = 'Checking for updates…';
+  } else if (status === 'up-to-date') {
+    message = latest ? `Up to date (v${latest})` : 'Up to date';
+    activeIcon = statusIconOk;
+  } else if (status === 'update-available') {
+    message = latest ? `Update available: v${latest}` : 'Update available';
+    activeIcon = statusIconUpdate;
+    if (homepageUrl) href = `${homepageUrl}/releases/latest`;
+  }
+
+  for (const icon of [statusIconOk, statusIconUpdate, statusIconUnknown]) {
+    icon.hidden = icon !== activeIcon;
+    icon.title = icon === activeIcon ? message : '';
+  }
+  versionStatus.title = message;
+  if (href) versionStatus.setAttribute('href', href);
+  else versionStatus.removeAttribute('href');
+}
+
+async function checkForUpdates() {
+  const response = await browser.runtime
+    .sendMessage({ type: 'get-update-status' })
+    .catch(() => null);
+  if (response?.status === 'up-to-date' || response?.status === 'update-available') {
+    renderUpdateStatus(response.status, response.latestVersion);
+  } else {
+    renderUpdateStatus('unknown');
+  }
 }
 
 function renderMeter(clipActive) {
@@ -167,6 +216,7 @@ function connectMeter(frameId) {
 function render() {
   slider.value = currentLevel;
   slider.disabled = unavailablePage || currentAuto;
+  slider.hidden = currentAuto;
   slider.setAttribute(
     'aria-valuetext',
     currentAuto ? `${currentLevel}% (Auto)` : `${currentLevel}%`,
@@ -318,6 +368,8 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 async function init() {
+  void checkForUpdates();
+
   const [tab] = await browser.tabs
     .query({ active: true, currentWindow: true })
     .catch(() => []);

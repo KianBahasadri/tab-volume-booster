@@ -1096,12 +1096,19 @@ test('skips seeking on live streams with an unbounded duration', () => {
   timers.runAll();
 });
 
-function loadBackground(initialStorage = {}) {
+function loadBackground(initialStorage = {}, options = {}) {
   const storage = structuredClone(initialStorage);
   const listeners = {};
   const badges = new Map();
   const tabMessages = [];
   const runtimeMessages = [];
+  const timers = new FakeTimers();
+  const fetchCalls = [];
+  const fetchImpl = options.fetch ?? (async () => {
+    throw new Error('fetch not mocked');
+  });
+  let now = options.now ?? 1_000_000;
+  let manifest = structuredClone(options.manifest ?? testManifest());
 
   function badge(tabId) {
     if (!badges.has(tabId)) badges.set(tabId, {});
@@ -1111,6 +1118,14 @@ function loadBackground(initialStorage = {}) {
   const context = vm.createContext({
     URL,
     console,
+    AbortController,
+    setTimeout: timers.setTimeout.bind(timers),
+    clearTimeout: timers.clearTimeout.bind(timers),
+    Date: { now: () => now },
+    fetch(url, init) {
+      fetchCalls.push({ url, init });
+      return fetchImpl(url, init);
+    },
     browser: {
       storage: {
         session: {
@@ -1148,6 +1163,9 @@ function loadBackground(initialStorage = {}) {
         },
       },
       runtime: {
+        getManifest() {
+          return structuredClone(manifest);
+        },
         onMessage: {
           addListener(listener) {
             listeners.message = listener;
@@ -1171,11 +1189,71 @@ function loadBackground(initialStorage = {}) {
     filename: 'background.js',
   });
 
-  return { storage, listeners, badges, tabMessages, runtimeMessages };
+  return {
+    storage,
+    listeners,
+    badges,
+    tabMessages,
+    runtimeMessages,
+    timers,
+    fetchCalls,
+    setNow(value) {
+      now = value;
+    },
+    setManifest(value) {
+      manifest = structuredClone(value);
+    },
+    compareVersions(left, right) {
+      return vm.runInContext(
+        `compareVersions(${JSON.stringify(left)}, ${JSON.stringify(right)})`,
+        context,
+      );
+    },
+  };
+}
+
+const testAddonId = 'tab-volume-booster@kianbahasadri.github.io';
+const testHomepage = 'https://github.com/KianBahasadri/tab-volume-booster';
+const testUpdateUrl = `${testHomepage}/releases/latest/download/updates.json`;
+
+function testManifest({ version = '2.3.0', updateUrl = testUpdateUrl } = {}) {
+  const manifest = {
+    version,
+    homepage_url: testHomepage,
+    browser_specific_settings: {
+      gecko: { id: testAddonId },
+    },
+  };
+  if (updateUrl) manifest.browser_specific_settings.gecko.update_url = updateUrl;
+  return manifest;
+}
+
+function updatesData(versions, addonId = testAddonId) {
+  return {
+    addons: {
+      [addonId]: {
+        updates: versions.map((version) => ({ version })),
+      },
+    },
+  };
+}
+
+function jsonResponse(body, { ok = true, status = 200 } = {}) {
+  return {
+    ok,
+    status,
+    async json() {
+      return body;
+    },
+  };
 }
 
 async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function requestUpdateStatus(listeners) {
+  return { ...(await listeners.message({ type: 'get-update-status' }, {})) };
 }
 
 async function headerValues(listeners, tabId) {
@@ -1302,6 +1380,248 @@ test('background removes level, Auto, and CORS state when a tab closes', async (
   assert.equal(headers['access-control-allow-origin'], undefined);
 });
 
+test('background compares dotted versions numerically and ignores malformed values', () => {
+  const { compareVersions } = loadBackground();
+
+  assert.equal(compareVersions('2.10.0', '2.2.0'), 1);
+  assert.equal(compareVersions('2.2.0', '2.10.0'), -1);
+  assert.equal(compareVersions('2.2.0', '2.2.0'), 0);
+  assert.equal(compareVersions('2.2', '2.2.0'), 0);
+  assert.equal(compareVersions('2.3.0', '2.2.0'), 1);
+  assert.equal(compareVersions('2.2.0-beta', '2.2.0'), 0);
+  assert.equal(compareVersions('', '2.2.0'), 0);
+});
+
+test('background get-update-status reports up-to-date and update-available states', async () => {
+  const upToDate = loadBackground(
+    {},
+    { fetch: async () => jsonResponse(updatesData(['2.3.0'])) },
+  );
+  await settle();
+  assert.deepEqual(await requestUpdateStatus(upToDate.listeners), {
+    version: '2.3.0',
+    status: 'up-to-date',
+    latestVersion: '2.3.0',
+  });
+  assert.equal(upToDate.fetchCalls.length, 1);
+  assert.equal(upToDate.fetchCalls[0].url, testUpdateUrl);
+  assert.equal(upToDate.fetchCalls[0].init.cache, 'no-cache');
+  assert.ok(upToDate.fetchCalls[0].init.signal);
+
+  const available = loadBackground(
+    {},
+    {
+      fetch: async () =>
+        jsonResponse(updatesData(['2.2.0', '2.10.0', 'not-a-version', '2.9.0'])),
+    },
+  );
+  await settle();
+  assert.deepEqual(await requestUpdateStatus(available.listeners), {
+    version: '2.3.0',
+    status: 'update-available',
+    latestVersion: '2.10.0',
+  });
+
+  const ahead = loadBackground(
+    {},
+    {
+      manifest: testManifest({ version: '2.11.0' }),
+      fetch: async () => jsonResponse(updatesData(['2.10.0'])),
+    },
+  );
+  await settle();
+  assert.deepEqual(await requestUpdateStatus(ahead.listeners), {
+    version: '2.11.0',
+    status: 'up-to-date',
+    latestVersion: '2.10.0',
+  });
+});
+
+test('background get-update-status degrades to unknown on fetch, HTTP, and JSON failures', async () => {
+  const fetches = [
+    async () => {
+      throw new Error('offline');
+    },
+    async () => jsonResponse({}, { ok: false, status: 500 }),
+    async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        throw new Error('bad json');
+      },
+    }),
+    async () => jsonResponse({ addons: {} }),
+    async () => jsonResponse(updatesData(['not-a-version', ''])),
+  ];
+
+  for (const fetch of fetches) {
+    const background = loadBackground({}, { fetch });
+    await settle();
+    assert.deepEqual(await requestUpdateStatus(background.listeners), {
+      version: '2.3.0',
+      status: 'unknown',
+      latestVersion: null,
+    });
+  }
+
+  const missingUrl = loadBackground(
+    {},
+    {
+      manifest: testManifest({ updateUrl: '' }),
+      fetch: async () => jsonResponse(updatesData(['2.3.0'])),
+    },
+  );
+  await settle();
+  assert.deepEqual(await requestUpdateStatus(missingUrl.listeners), {
+    version: '2.3.0',
+    status: 'unknown',
+    latestVersion: null,
+  });
+  assert.equal(missingUrl.fetchCalls.length, 0);
+});
+
+test('background update check aborts after its timeout', async () => {
+  let signal;
+  const background = loadBackground(
+    {},
+    {
+      fetch(url, init) {
+        signal = init.signal;
+        return new Promise((resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      },
+    },
+  );
+  await settle();
+
+  const pending = requestUpdateStatus(background.listeners);
+  await settle();
+  assert.ok(signal);
+  assert.equal(signal.aborted, false);
+
+  background.timers.runAll();
+  assert.deepEqual(await pending, {
+    version: '2.3.0',
+    status: 'unknown',
+    latestVersion: null,
+  });
+  assert.equal(signal.aborted, true);
+});
+
+test('background caches update status and deduplicates in-flight checks', async () => {
+  let resolveFirst;
+  let calls = 0;
+  const background = loadBackground(
+    {},
+    {
+      now: 1000,
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return jsonResponse(updatesData(['2.4.0']));
+      },
+    },
+  );
+  await settle();
+
+  const first = requestUpdateStatus(background.listeners);
+  const second = requestUpdateStatus(background.listeners);
+  await settle();
+  assert.equal(background.fetchCalls.length, 1);
+
+  resolveFirst(jsonResponse(updatesData(['2.3.0'])));
+  const expected = { version: '2.3.0', status: 'up-to-date', latestVersion: '2.3.0' };
+  assert.deepEqual(await first, expected);
+  assert.deepEqual(await second, expected);
+
+  assert.deepEqual(await requestUpdateStatus(background.listeners), expected);
+  assert.equal(background.fetchCalls.length, 1);
+
+  background.setNow(1000 + 59 * 60 * 1000);
+  assert.deepEqual(await requestUpdateStatus(background.listeners), expected);
+  assert.equal(background.fetchCalls.length, 1);
+
+  background.setNow(1000 + 61 * 60 * 1000);
+  assert.deepEqual(await requestUpdateStatus(background.listeners), {
+    version: '2.3.0',
+    status: 'update-available',
+    latestVersion: '2.4.0',
+  });
+  assert.equal(background.fetchCalls.length, 2);
+});
+
+test('background caches failed update checks for five minutes', async () => {
+  let calls = 0;
+  const background = loadBackground(
+    {},
+    {
+      now: 0,
+      fetch: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error('offline');
+        return jsonResponse(updatesData(['2.3.0']));
+      },
+    },
+  );
+  await settle();
+
+  const unknown = { version: '2.3.0', status: 'unknown', latestVersion: null };
+  assert.deepEqual(await requestUpdateStatus(background.listeners), unknown);
+  assert.equal(background.fetchCalls.length, 1);
+
+  background.setNow(4 * 60 * 1000);
+  assert.deepEqual(await requestUpdateStatus(background.listeners), unknown);
+  assert.equal(background.fetchCalls.length, 1);
+
+  background.setNow(6 * 60 * 1000);
+  assert.deepEqual(await requestUpdateStatus(background.listeners), {
+    version: '2.3.0',
+    status: 'up-to-date',
+    latestVersion: '2.3.0',
+  });
+  assert.equal(background.fetchCalls.length, 2);
+});
+
+test('background compares cached latest version against the live manifest version', async () => {
+  const background = loadBackground(
+    {},
+    {
+      now: 0,
+      manifest: testManifest({ version: '2.3.0' }),
+      fetch: async () => jsonResponse(updatesData(['2.4.0'])),
+    },
+  );
+  await settle();
+
+  assert.deepEqual(await requestUpdateStatus(background.listeners), {
+    version: '2.3.0',
+    status: 'update-available',
+    latestVersion: '2.4.0',
+  });
+  assert.equal(background.fetchCalls.length, 1);
+
+  background.setManifest(testManifest({ version: '2.4.0' }));
+  assert.deepEqual(await requestUpdateStatus(background.listeners), {
+    version: '2.4.0',
+    status: 'up-to-date',
+    latestVersion: '2.4.0',
+  });
+  assert.equal(background.fetchCalls.length, 1);
+
+  background.setManifest(testManifest({ version: '2.5.0' }));
+  assert.deepEqual(await requestUpdateStatus(background.listeners), {
+    version: '2.5.0',
+    status: 'up-to-date',
+    latestVersion: '2.4.0',
+  });
+  assert.equal(background.fetchCalls.length, 1);
+});
+
 class FakeElement extends FakeEventTarget {
   constructor(id, tag = 'div') {
     super();
@@ -1332,6 +1652,10 @@ class FakeElement extends FakeEventTarget {
 
   getAttribute(name) {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
   }
 
   focus() {
@@ -1367,6 +1691,8 @@ function loadPopup({
   state = { level: 100, auto: false },
   restricted = false,
   sidebar = false,
+  manifest = testManifest(),
+  updateStatus = { version: manifest.version, status: 'up-to-date', latestVersion: manifest.version },
 } = {}) {
   const elements = {
     level: new FakeInput('level'),
@@ -1379,6 +1705,12 @@ function loadPopup({
     meterPeak: new FakeElement('meterPeak'),
     clip: new FakeElement('clip', 'span'),
     pin: new FakeElement('pin', 'button'),
+    repoLink: new FakeElement('repoLink', 'a'),
+    versionStatus: new FakeElement('versionStatus', 'a'),
+    versionLabel: new FakeElement('versionLabel', 'span'),
+    statusIconOk: new FakeElement('statusIconOk', 'span'),
+    statusIconUpdate: new FakeElement('statusIconUpdate', 'span'),
+    statusIconUnknown: new FakeElement('statusIconUnknown', 'span'),
   };
   elements.reset.disabled = true;
   elements.meterPeak.hidden = true;
@@ -1389,7 +1721,10 @@ function loadPopup({
   const tabMessages = [];
   const connections = [];
   const actions = [];
+  const updateRequests = [];
   const pendingGetLevel = [];
+  let currentManifest = structuredClone(manifest);
+  let currentUpdateStatus = { ...updateStatus };
   let currentState = { level: state.level, auto: state.auto };
   let restrictedPage = restricted;
   let deferState = false;
@@ -1438,6 +1773,9 @@ function loadPopup({
         },
       },
       runtime: {
+        getManifest() {
+          return structuredClone(currentManifest);
+        },
         onMessage: {
           addListener(listener) {
             listeners.runtimeMessage = listener;
@@ -1445,6 +1783,10 @@ function loadPopup({
         },
         async sendMessage(message) {
           sent.push({ ...message });
+          if (message.type === 'get-update-status') {
+            updateRequests.push({ ...message });
+            return { ...currentUpdateStatus };
+          }
           if (message.type === 'get-level') {
             if (deferState) {
               return new Promise((resolve) => {
@@ -1502,6 +1844,13 @@ function loadPopup({
     tabMessages,
     connections,
     actions,
+    updateRequests,
+    setManifest(value) {
+      currentManifest = structuredClone(value);
+    },
+    setUpdateStatus(value) {
+      currentUpdateStatus = { ...value };
+    },
     setState(level, auto) {
       currentState = { level, auto };
     },
@@ -1691,6 +2040,136 @@ test('popup re-syncs state on tab switches and reloads', async () => {
   listeners.activated({ tabId: 3, windowId: 2 });
   await settle();
   assert.equal(sent.filter((message) => message.type === 'get-level').length, getLevelCount);
+});
+
+test('popup renders version and an up-to-date footer immediately on load', async () => {
+  const immediate = loadPopup();
+  assert.equal(immediate.elements.versionLabel.textContent, 'v2.3.0');
+  assert.equal(immediate.elements.repoLink.getAttribute('href'), testHomepage);
+  assert.equal(immediate.elements.statusIconUnknown.hidden, false);
+  assert.equal(immediate.elements.versionStatus.getAttribute('href'), null);
+
+  const popup = await loadPopupReady();
+  const { elements, updateRequests } = popup;
+
+  assert.equal(elements.versionLabel.textContent, 'v2.3.0');
+  assert.equal(elements.repoLink.getAttribute('href'), testHomepage);
+  assert.equal(elements.statusIconOk.hidden, false);
+  assert.equal(elements.statusIconUpdate.hidden, true);
+  assert.equal(elements.statusIconUnknown.hidden, true);
+  assert.equal(elements.versionStatus.getAttribute('href'), null);
+  assert.equal(elements.versionStatus.title, 'Up to date (v2.3.0)');
+  assert.equal(elements.statusIconOk.title, 'Up to date (v2.3.0)');
+  assert.equal(updateRequests.length, 1);
+  assert.deepEqual(updateRequests[0], { type: 'get-update-status' });
+});
+
+test('popup links an available update to the latest release', async () => {
+  const popup = await loadPopupReady({
+    updateStatus: { version: '2.3.0', status: 'update-available', latestVersion: '2.4.0' },
+  });
+  const { elements } = popup;
+
+  assert.equal(elements.versionLabel.textContent, 'v2.3.0');
+  assert.equal(elements.statusIconUpdate.hidden, false);
+  assert.equal(elements.statusIconOk.hidden, true);
+  assert.equal(elements.statusIconUnknown.hidden, true);
+  assert.equal(elements.versionStatus.getAttribute('href'), `${testHomepage}/releases/latest`);
+  assert.equal(elements.versionStatus.title, 'Update available: v2.4.0');
+  assert.equal(elements.statusIconUpdate.title, 'Update available: v2.4.0');
+});
+
+test('popup shows a neutral footer when update status is unknown', async () => {
+  const popup = await loadPopupReady({
+    updateStatus: { version: '2.3.0', status: 'unknown', latestVersion: null },
+  });
+  const { elements } = popup;
+
+  assert.equal(elements.versionLabel.textContent, 'v2.3.0');
+  assert.equal(elements.statusIconUnknown.hidden, false);
+  assert.equal(elements.statusIconOk.hidden, true);
+  assert.equal(elements.statusIconUpdate.hidden, true);
+  assert.equal(elements.versionStatus.getAttribute('href'), null);
+  assert.equal(elements.versionStatus.title, 'Could not check for updates');
+  assert.equal(elements.statusIconUnknown.title, 'Could not check for updates');
+});
+
+test('popup checks update status once and keeps the footer active on restricted pages', async () => {
+  const popup = await loadPopupReady({
+    state: { level: 300, auto: true },
+    restricted: true,
+    updateStatus: { version: '2.3.0', status: 'update-available', latestVersion: '2.4.0' },
+  });
+  const { elements, listeners, updateRequests } = popup;
+
+  assert.equal(updateRequests.length, 1);
+  assert.equal(elements.versionLabel.textContent, 'v2.3.0');
+  assert.equal(elements.repoLink.getAttribute('href'), testHomepage);
+  assert.equal(elements.statusIconUpdate.hidden, false);
+  assert.equal(elements.versionStatus.getAttribute('href'), `${testHomepage}/releases/latest`);
+  assert.equal(elements.status.textContent, 'Unavailable on this page.');
+  assert.equal(elements.level.hidden, true);
+
+  popup.setState(80, false);
+  listeners.activated({ tabId: 2, windowId: 1 });
+  await settle();
+  await settle();
+
+  assert.equal(updateRequests.length, 1);
+  assert.equal(elements.versionLabel.textContent, 'v2.3.0');
+  assert.equal(elements.repoLink.getAttribute('href'), testHomepage);
+  assert.equal(elements.statusIconUpdate.hidden, false);
+  assert.equal(elements.versionStatus.getAttribute('href'), `${testHomepage}/releases/latest`);
+});
+
+test('popup hides the manual slider in Auto mode without losing its value or the meter', async () => {
+  const popup = await loadPopupReady({ state: { level: 250, auto: true } });
+  const { elements, listeners } = popup;
+
+  assert.equal(elements.level.hidden, true);
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.level.value, '250');
+  assert.equal(elements.value.value, 'Auto');
+  assert.equal(elements.meter.hidden, false);
+
+  elements.auto.emit('click');
+  await settle();
+  assert.equal(elements.level.hidden, false);
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.level.value, '250');
+  assert.equal(elements.meter.hidden, false);
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 250, auto: true },
+    {},
+  );
+  assert.equal(elements.level.hidden, true);
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.level.value, '250');
+  assert.equal(elements.meter.hidden, false);
+
+  elements.reset.emit('click');
+  await settle();
+  assert.equal(elements.level.hidden, false);
+  assert.equal(elements.level.disabled, false);
+  assert.equal(elements.level.value, '100');
+  assert.equal(elements.meter.hidden, false);
+
+  popup.setState(300, true);
+  listeners.activated({ tabId: 2, windowId: 1 });
+  await settle();
+  await settle();
+  assert.equal(elements.level.hidden, true);
+  assert.equal(elements.level.value, '300');
+  assert.equal(elements.meter.hidden, false);
+
+  popup.setState(75, false);
+  listeners.updated(2, { status: 'complete' });
+  await settle();
+  await settle();
+  assert.equal(elements.level.hidden, false);
+  assert.equal(elements.level.value, '75');
+  assert.equal(elements.meter.hidden, false);
 });
 
 function meterPercent(element) {

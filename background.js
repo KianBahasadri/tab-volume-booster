@@ -5,14 +5,127 @@ const maxLevel = 600;
 const storageKey = 'tabLevels';
 const autoStorageKey = 'autoTabs';
 const corsStorageKey = 'corsTabs';
+const updateCacheKey = 'updateStatus';
+const updateSuccessTtlMs = 60 * 60 * 1000;
+const updateFailureTtlMs = 5 * 60 * 1000;
+const updateTimeoutMs = 5000;
 const levels = new Map();
 const autoTabs = new Set();
 const corsTabs = new Set();
 
 let hydrated = false;
+let updateCheckPromise = null;
 
 function isValidLevel(value) {
   return Number.isInteger(value) && value >= 0 && value <= maxLevel;
+}
+
+function parseVersion(value) {
+  if (typeof value !== 'string' || !/^\d+(?:\.\d+)*$/.test(value)) return null;
+  return value.split('.').map(Number);
+}
+
+function compareVersions(left, right) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (!a || !b) return 0;
+
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i += 1) {
+    const difference = (a[i] ?? 0) - (b[i] ?? 0);
+    if (difference !== 0) return difference < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+function updateStatusResult(version, latestVersion) {
+  if (!parseVersion(latestVersion)) {
+    return { version, status: 'unknown', latestVersion: null };
+  }
+  return {
+    version,
+    status: compareVersions(version, latestVersion) < 0 ? 'update-available' : 'up-to-date',
+    latestVersion,
+  };
+}
+
+async function readUpdateCache() {
+  try {
+    const data = await browser.storage.session.get([updateCacheKey]);
+    const cache = data[updateCacheKey];
+    if (cache && typeof cache === 'object') return cache;
+  } catch {
+    // Fall through to a fresh check when the cache is unavailable.
+  }
+  return null;
+}
+
+async function writeUpdateCache(cache) {
+  try {
+    await browser.storage.session.set({ [updateCacheKey]: cache });
+  } catch {
+    // The status still resolves even when session storage is unavailable.
+  }
+}
+
+async function fetchLatestVersion(updateUrl, geckoId) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), updateTimeoutMs);
+
+  try {
+    const response = await fetch(updateUrl, { cache: 'no-cache', signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const data = await response.json();
+    const updates = data?.addons?.[geckoId]?.updates;
+    if (!Array.isArray(updates)) throw new Error('Malformed update manifest');
+
+    let latestVersion = null;
+    for (const entry of updates) {
+      const version = entry?.version;
+      if (!parseVersion(version)) continue;
+      if (!latestVersion || compareVersions(version, latestVersion) > 0) latestVersion = version;
+    }
+
+    if (!latestVersion) throw new Error('No valid update versions');
+    return latestVersion;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function runUpdateCheck(updateUrl, geckoId) {
+  try {
+    if (!updateUrl || !geckoId) throw new Error('Missing update metadata');
+    const latestVersion = await fetchLatestVersion(updateUrl, geckoId);
+    await writeUpdateCache({ checkedAt: Date.now(), latestVersion, failed: false });
+    return latestVersion;
+  } catch {
+    await writeUpdateCache({ checkedAt: Date.now(), latestVersion: null, failed: true });
+    return null;
+  }
+}
+
+async function getUpdateStatus() {
+  const manifest = browser.runtime.getManifest();
+  const version = manifest.version;
+  const gecko = manifest.browser_specific_settings?.gecko ?? {};
+  const now = Date.now();
+  const cache = await readUpdateCache();
+
+  if (cache && typeof cache.checkedAt === 'number') {
+    const ttl = cache.failed ? updateFailureTtlMs : updateSuccessTtlMs;
+    if (now - cache.checkedAt < ttl) {
+      // Always compare against the live manifest so an upgrade clears an outdated status.
+      return updateStatusResult(version, cache.failed ? null : cache.latestVersion);
+    }
+  }
+
+  updateCheckPromise ??= runUpdateCheck(gecko.update_url, gecko.id).finally(() => {
+    updateCheckPromise = null;
+  });
+
+  return updateStatusResult(version, await updateCheckPromise);
 }
 
 function getOrigin(url) {
@@ -159,6 +272,8 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
 
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!message || typeof message !== 'object') return;
+
+  if (message.type === 'get-update-status') return getUpdateStatus();
 
   if (message.type === 'get-level') {
     const tabId = Number.isInteger(message.tabId) ? message.tabId : sender.tab?.id;

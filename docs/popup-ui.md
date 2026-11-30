@@ -8,7 +8,7 @@ Controls are rendered in Firefox's native toolbar `action` popup and in the `sid
 - The **Pin** button in the popup calls `browser.sidebarAction.open()` synchronously inside the click handler, then closes the popup. In the sidebar the same button reads **Unpin** and calls `browser.sidebarAction.close()`.
 - `popup.js` detects the sidebar with `browser.extension.getViews({ type: 'sidebar' })?.includes(window)`. The sidebar uses fluid width (`body.sidebar`), while the toolbar popup keeps its fixed `288px` width.
 - Pressing **Escape** closes the toolbar popup natively.
-- On open, `popup.js` queries the active tab, fetches its current `{ level, auto }` via `{ type: 'get-level', tabId }`, sends `{ type: 'query-status' }` to all frames in that tab, and focuses the slider (or the Auto button when Auto has disabled the slider).
+- On open, `popup.js` queries the active tab, fetches its current `{ level, auto }` via `{ type: 'get-level', tabId }`, sends `{ type: 'query-status' }` to all frames in that tab, and focuses the slider (or the Auto button when Auto has hidden and disabled the slider).
 
 ## Styling and Controls
 
@@ -19,9 +19,21 @@ Controls are rendered in Firefox's native toolbar `action` popup and in the `sid
   - **Reset** button (`#reset`), disabled when `auto === false && level === 100` or on unavailable pages, returning the tab to manual `100%` with Auto off.
   - **Pin / Unpin** button (`#pin`), always enabled, including on restricted pages.
   - Live status region (`<span id="status" role="status">`).
-- While Auto is on, the manual slider is disabled and retains its saved value, the readout shows `Auto`, and Reset stays enabled even at manual `100%`.
-- Toggling Auto off re-enables the slider at the preserved manual value and sends the full `{ level, auto }` state to `background.js`. Slider `input` and Reset `click` also send `{ type: 'set-state', tabId, level, auto }`.
-- On restricted pages (`about:*`, `addons.mozilla.org`, or no active tab), the slider, Auto toggle, and Reset are all disabled and the status shows `Unavailable on this page.` Pin/Unpin remains usable.
+  - Bottom-right footer with the installed version, update-status icon, and GitHub repository link.
+- While Auto is on, the manual slider is hidden (`hidden` attribute plus `disabled`) and retains its saved value, the readout shows `Auto`, and Reset stays enabled even at manual `100%`. The live audio level meter stays visible in both modes.
+- Toggling Auto off re-enables and reveals the slider at the preserved manual value and sends the full `{ level, auto }` state to `background.js`. Slider `input` and Reset `click` also send `{ type: 'set-state', tabId, level, auto }`.
+- On restricted pages (`about:*`, `addons.mozilla.org`, or no active tab), the slider, Auto toggle, and Reset are all disabled and the status shows `Unavailable on this page.` Pin/Unpin and the footer remain usable.
+
+## Version Footer and Update Status
+
+- The footer sits at the bottom right of both the `288px` toolbar popup and the fluid sidebar. It is rendered from `browser.runtime.getManifest()`: `homepage_url` supplies the GitHub and `releases/latest` links, while `version` supplies the `v<version>` readout. The version text appears synchronously on load.
+- `popup.js` sends `{ type: 'get-update-status' }` once from `init()`, never from per-tab `syncTab()`, because update status is extension-wide.
+- Footer states:
+  - `up-to-date`: green check icon, muted version text, `title="Up to date (vX.Y.Z)"`, not a link.
+  - `update-available`: amber update icon, accent version text, `title="Update available: vX.Y.Z"`, and the version control links to `${homepage_url}/releases/latest` in a new tab.
+  - `checking` / `unknown`: neutral icon with `title="Checking for updates…"` or `"Could not check for updates"`, never green and never a link.
+- The GitHub icon is an inline SVG link to `homepage_url` with `aria-label="GitHub repository"` and `title="View on GitHub"`. All footer updates use DOM properties and static inline SVGs; no remote markup or external assets.
+- Both footer links use `target="_blank" rel="noopener noreferrer"`. The footer has no disabled state, so it remains clickable on restricted pages.
 
 ## Audio Level Meter
 

@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Tab Volume Booster",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Adjust the volume of compatible web audio and video players from 0% to 600% per tab.",
+  "homepage_url": "https://github.com/KianBahasadri/tab-volume-booster",
   "browser_specific_settings": {
     "gecko": {
       "id": "tab-volume-booster@kianbahasadri.github.io",
