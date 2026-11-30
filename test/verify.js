@@ -186,6 +186,37 @@ class FakeMutationObserver {
   disconnect() {}
 }
 
+class FakePort {
+  constructor(name = 'meter') {
+    this.name = name;
+    this.messages = [];
+    this.messageListeners = [];
+    this.disconnectListeners = [];
+    this.disconnected = false;
+    this.onMessage = {
+      addListener: (listener) => this.messageListeners.push(listener),
+    };
+    this.onDisconnect = {
+      addListener: (listener) => this.disconnectListeners.push(listener),
+    };
+  }
+
+  postMessage(message) {
+    if (this.disconnected) throw new Error('port disconnected');
+    this.messages.push(message);
+  }
+
+  emitMessage(message) {
+    for (const listener of this.messageListeners) listener(message);
+  }
+
+  disconnect() {
+    if (this.disconnected) return;
+    this.disconnected = true;
+    for (const listener of this.disconnectListeners) listener();
+  }
+}
+
 class FakeAudioParam {
   constructor(value) {
     this.value = value;
@@ -305,6 +336,8 @@ function lastTargetEvent(gain) {
 
 function loadContent(state = { level: 100, auto: false }) {
   const timers = new FakeTimers();
+  const listeners = {};
+  const sent = [];
   const document = Object.assign(new FakeEventTarget(), {
     querySelectorAll: () => [],
   });
@@ -326,8 +359,18 @@ function loadContent(state = { level: 100, auto: false }) {
     clearInterval: timers.clearInterval.bind(timers),
     browser: {
       runtime: {
-        onMessage: { addListener() {} },
-        sendMessage() {
+        onConnect: {
+          addListener(listener) {
+            listeners.connect = listener;
+          },
+        },
+        onMessage: {
+          addListener(listener) {
+            listeners.message = listener;
+          },
+        },
+        sendMessage(message) {
+          sent.push({ ...message });
           return Promise.resolve({ ...state });
         },
       },
@@ -345,11 +388,16 @@ function loadContent(state = { level: 100, auto: false }) {
           'globalThis.__content = {',
           '  enableCors, refreshPlayers, players, reloading, unavailable, routed,',
           '  applyState, route, startAudio, sampleLoudness, syncLoudnessTimer,',
+          '  sampleMeter, syncMeterTimer, resumeAudio, hasPlayingRoutedPlayer,',
           '  get auto() { return auto; },',
           '  get normalizerGain() { return normalizerGain; },',
           '  get loudnessTimer() { return loudnessTimer; },',
+          '  get meterTimer() { return meterTimer; },',
+          '  get meterSettled() { return meterSettled; },',
+          '  get meterPorts() { return meterPorts; },',
           '  get audioContext() { return audioContext; },',
           '  get inputAnalyser() { return inputAnalyser; },',
+          '  get outputAnalyser() { return outputAnalyser; },',
           '  get gain() { return gain; },',
           '  get normalizer() { return normalizer; },',
           '  get limiter() { return limiter; },',
@@ -361,7 +409,14 @@ function loadContent(state = { level: 100, auto: false }) {
     );
   vm.runInContext(source, context, { filename: 'content.js' });
 
-  return { content: context.__content, timers };
+  const content = context.__content;
+  content.connectMeterPort = (name = 'meter') => {
+    const port = new FakePort(name);
+    listeners.connect?.(port);
+    return port;
+  };
+
+  return { content, timers, sent };
 }
 
 function addPlayingPlayer(content, url = 'https://site.example/video.mp4', options = {}) {
@@ -398,7 +453,7 @@ function test(name, callback) {
   tests.push({ name, callback });
 }
 
-test('content routes through a pre-gain analyser, normalizer, and post-gain limiter', () => {
+test('content routes through a pre-gain analyser, normalizer, limiter, and output analyser', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content);
 
@@ -410,20 +465,141 @@ test('content routes through a pre-gain analyser, normalizer, and post-gain limi
   const gain = content.gain;
   const normalizer = content.normalizer;
   const limiter = content.limiter;
+  const outputAnalyser = content.outputAnalyser;
 
   assert.equal(source.player, player);
   assert.deepEqual(source.connections, [analyser]);
   assert.deepEqual(analyser.connections, [gain]);
   assert.deepEqual(gain.connections, [normalizer]);
   assert.deepEqual(normalizer.connections, [limiter]);
-  assert.deepEqual(limiter.connections, [context.destination]);
-  assert.equal(context.nodes.filter((node) => node.type === 'analyser').length, 1);
+  assert.deepEqual(limiter.connections, [outputAnalyser]);
+  assert.deepEqual(outputAnalyser.connections, [context.destination]);
+  assert.equal(context.nodes.filter((node) => node.type === 'analyser').length, 2);
   assert.equal(context.nodes.filter((node) => node.type === 'compressor').length, 1);
+  assert.equal(analyser.fftSize, 2048);
+  assert.equal(outputAnalyser.fftSize, 2048);
   assert.ok(limiter.threshold.value >= -3 && limiter.threshold.value <= -1.5);
   assert.ok(limiter.ratio.value >= 10);
   assert.ok(limiter.attack.value > 0 && limiter.attack.value <= 0.005);
   assert.equal(content.routed.has(player), true);
   assert.notEqual(content.loudnessTimer, 0);
+});
+
+test('content output meter reports unclamped float peaks and detects clipping', () => {
+  const { content } = loadContent();
+  addPlayingPlayer(content);
+  content.applyState(100, true);
+  const port = content.connectMeterPort();
+
+  const samples = new Float32Array(content.outputAnalyser.fftSize);
+  samples.fill(1.25);
+  content.outputAnalyser.samples = samples;
+  content.sampleMeter();
+  assert.equal(port.messages.at(-1).peak, 1.25);
+
+  samples.fill(-0.5);
+  content.outputAnalyser.samples = samples;
+  content.sampleMeter();
+  assert.equal(port.messages.at(-1).peak, 0.5);
+
+  assert.equal(content.outputAnalyser.fftSize, 2048);
+});
+
+test('content meter timer runs only while ports and playback are live', () => {
+  const { content, timers } = loadContent();
+  const player = addPlayingPlayer(content);
+  content.applyState(100, false);
+
+  content.connectMeterPort('other');
+  assert.equal(content.meterPorts.size, 0);
+
+  const port = content.connectMeterPort();
+  assert.equal(content.meterPorts.size, 1);
+  assert.notEqual(content.meterTimer, 0);
+
+  const samples = new Float32Array(content.outputAnalyser.fftSize);
+  samples.fill(0.75);
+  content.outputAnalyser.samples = samples;
+  timers.tick();
+  assert.equal(port.messages.at(-1).peak, 0.75);
+
+  samples.fill(0);
+  content.outputAnalyser.samples = samples;
+  timers.tick();
+  assert.equal(port.messages.at(-1).peak, 0);
+  const messageCount = port.messages.length;
+  timers.tick();
+  assert.equal(port.messages.length, messageCount);
+
+  samples.fill(0.6);
+  content.outputAnalyser.samples = samples;
+  timers.tick();
+  assert.ok(Math.abs(port.messages.at(-1).peak - 0.6) < 1e-6);
+  player.paused = true;
+  content.refreshPlayers(true);
+  assert.equal(content.meterTimer, 0);
+  assert.equal(port.messages.at(-1).peak, 0);
+
+  const stoppedCount = port.messages.length;
+  content.syncMeterTimer();
+  assert.equal(port.messages.length, stoppedCount);
+
+  player.paused = false;
+  content.refreshPlayers(true);
+  assert.notEqual(content.meterTimer, 0);
+  port.disconnect();
+  assert.equal(content.meterPorts.size, 0);
+  assert.equal(content.meterTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+});
+
+test('content meters same-origin playback at manual 100% without reloading or loudness polling', () => {
+  const { content, timers, sent } = loadContent();
+  const player = addPlayingPlayer(content, 'https://site.example/video.mp4', { time: 42 });
+  content.applyState(100, false);
+  assert.equal(content.audioContext, undefined);
+
+  content.connectMeterPort();
+  assert.ok(content.audioContext);
+  assert.equal(content.audioContext.state, 'running');
+  assert.equal(content.routed.has(player), true);
+  assert.notEqual(content.meterTimer, 0);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(timers.intervalCount(), 1);
+  assert.equal(player.loadCalls, 0);
+  assert.equal(player.currentTime, 42);
+  assert.equal(player.playCalls, 0);
+
+  const status = sent.filter((message) => message.type === 'frame-status').at(-1);
+  assert.equal(status.metered, 1);
+  assert.equal(status.unroutedCors, 0);
+  assert.equal(status.suspended, false);
+
+  content.audioContext.state = 'suspended';
+  content.resumeAudio();
+  assert.equal(content.audioContext.state, 'running');
+});
+
+test('content leaves cross-origin non-CORS media untouched at manual 100% while metering', () => {
+  const { content, timers, sent } = loadContent();
+  const player = addPlayingPlayer(content, 'https://cdn.example/video.mp4', { time: 42 });
+  content.applyState(100, false);
+
+  content.connectMeterPort();
+  assert.equal(player.loadCalls, 0);
+  assert.equal(player.crossOrigin, null);
+  assert.equal(player.currentTime, 42);
+  assert.equal(content.audioContext, undefined);
+  assert.equal(content.loudnessTimer, 0);
+  assert.equal(content.meterTimer, 0);
+  assert.equal(timers.intervalCount(), 0);
+
+  const status = sent.filter((message) => message.type === 'frame-status').at(-1);
+  assert.equal(status.playing, 1);
+  assert.equal(status.compatible, 1);
+  assert.equal(status.metered, 0);
+  assert.equal(status.unroutedCors, 1);
+  assert.equal(status.suspended, false);
 });
 
 test('content auto gain boosts quiet audio, attenuates loud audio, and caps at 600%', () => {
@@ -1132,8 +1308,20 @@ class FakeElement extends FakeEventTarget {
     this.id = id;
     this.tagName = tag.toUpperCase();
     this.disabled = false;
+    this.hidden = false;
     this.textContent = '';
+    this.title = '';
     this.value = '';
+    this.style = {};
+    this.classList = {
+      values: new Set(),
+      add(name) {
+        this.values.add(name);
+      },
+      contains(name) {
+        return this.values.has(name);
+      },
+    };
     this.attributes = new Map();
     this.focused = false;
   }
@@ -1174,32 +1362,81 @@ class FakeInput extends FakeElement {
   }
 }
 
-function loadPopup({ tab = { id: 1, windowId: 1 }, state = { level: 100, auto: false }, restricted = false } = {}) {
+function loadPopup({
+  tab = { id: 1, windowId: 1 },
+  state = { level: 100, auto: false },
+  restricted = false,
+  sidebar = false,
+} = {}) {
   const elements = {
     level: new FakeInput('level'),
     auto: new FakeElement('auto', 'button'),
     value: new FakeElement('value', 'output'),
     reset: new FakeElement('reset', 'button'),
     status: new FakeElement('status', 'span'),
+    meter: new FakeElement('meter'),
+    meterFill: new FakeElement('meterFill'),
+    meterPeak: new FakeElement('meterPeak'),
+    clip: new FakeElement('clip', 'span'),
+    pin: new FakeElement('pin', 'button'),
   };
   elements.reset.disabled = true;
+  elements.meterPeak.hidden = true;
+  elements.clip.hidden = true;
 
   const listeners = {};
   const sent = [];
   const tabMessages = [];
+  const connections = [];
+  const actions = [];
+  const pendingGetLevel = [];
   let currentState = { level: state.level, auto: state.auto };
   let restrictedPage = restricted;
+  let deferState = false;
 
   const document = {
+    body: new FakeElement('body', 'body'),
     getElementById(id) {
       return elements[id];
     },
   };
 
+  const window = {
+    close() {
+      actions.push('window-close');
+    },
+  };
+
+  let nextFrameId = 1;
+  const frames = new Map();
+
   const context = vm.createContext({
     document,
+    window,
     console,
+    requestAnimationFrame(callback) {
+      const id = nextFrameId;
+      nextFrameId += 1;
+      frames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      frames.delete(id);
+    },
     browser: {
+      extension: {
+        getViews({ type }) {
+          return sidebar && type === 'sidebar' ? [window] : [];
+        },
+      },
+      sidebarAction: {
+        open() {
+          actions.push('sidebar-open');
+        },
+        close() {
+          actions.push('sidebar-close');
+        },
+      },
       runtime: {
         onMessage: {
           addListener(listener) {
@@ -1208,7 +1445,14 @@ function loadPopup({ tab = { id: 1, windowId: 1 }, state = { level: 100, auto: f
         },
         async sendMessage(message) {
           sent.push({ ...message });
-          if (message.type === 'get-level') return { ...currentState };
+          if (message.type === 'get-level') {
+            if (deferState) {
+              return new Promise((resolve) => {
+                pendingGetLevel.push({ tabId: message.tabId, resolve });
+              });
+            }
+            return { ...currentState };
+          }
           if (message.type === 'set-state') {
             currentState = { level: message.level, auto: message.auto };
             return { ...currentState };
@@ -1219,6 +1463,13 @@ function loadPopup({ tab = { id: 1, windowId: 1 }, state = { level: 100, auto: f
       tabs: {
         async query() {
           return tab ? [{ ...tab }] : [];
+        },
+        connect(tabId, options) {
+          const port = new FakePort(options?.name);
+          port.tabId = tabId;
+          port.frameId = options?.frameId;
+          connections.push(port);
+          return port;
         },
         async sendMessage(tabId, message) {
           tabMessages.push({ tabId, message: { ...message } });
@@ -1245,14 +1496,35 @@ function loadPopup({ tab = { id: 1, windowId: 1 }, state = { level: 100, auto: f
 
   return {
     elements,
+    body: document.body,
     listeners,
     sent,
     tabMessages,
+    connections,
+    actions,
     setState(level, auto) {
       currentState = { level, auto };
     },
     setRestricted(value) {
       restrictedPage = value;
+    },
+    setDefer(value) {
+      deferState = value;
+    },
+    resolveGetLevel(tabId, level, auto) {
+      const index = pendingGetLevel.findIndex((entry) => entry.tabId === tabId);
+      if (index < 0) return false;
+      const [entry] = pendingGetLevel.splice(index, 1);
+      entry.resolve({ level, auto });
+      return true;
+    },
+    tickFrame(now = 0) {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      for (const callback of callbacks) callback(now);
+    },
+    frameCount() {
+      return frames.size;
     },
     getState() {
       return { ...currentState };
@@ -1315,11 +1587,27 @@ test('popup disables Auto, slider, and Reset on restricted pages', async () => {
     state: { level: 300, auto: true },
     restricted: true,
   });
-  const { elements } = popup;
+  const { elements, listeners, connections } = popup;
 
   assert.equal(elements.level.disabled, true);
   assert.equal(elements.auto.disabled, true);
   assert.equal(elements.reset.disabled, true);
+  assert.equal(elements.pin.disabled, false);
+  assert.equal(elements.status.textContent, 'Unavailable on this page.');
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 0,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    { tab: { id: 1 }, frameId: 0 },
+  );
+  assert.equal(connections.length, 0);
   assert.equal(elements.status.textContent, 'Unavailable on this page.');
 });
 
@@ -1403,6 +1691,223 @@ test('popup re-syncs state on tab switches and reloads', async () => {
   listeners.activated({ tabId: 3, windowId: 2 });
   await settle();
   assert.equal(sent.filter((message) => message.type === 'get-level').length, getLevelCount);
+});
+
+function meterPercent(element) {
+  const match = /^inset\(0 ([\d.e+-]+)% 0 0\)$/.exec(element.style.clipPath ?? '');
+  assert.ok(match, `unexpected meter clip path: ${element.style.clipPath}`);
+  return 100 - Number(match[1]);
+}
+
+test('popup maps meter peaks to a fixed -60 dBFS to 0 dBFS scale', async () => {
+  const popup = await loadPopupReady();
+  const { elements, listeners, connections } = popup;
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 1,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    { tab: { id: 1 }, frameId: 0 },
+  );
+  assert.equal(connections.length, 1);
+  const port = connections[0];
+
+  port.emitMessage({ peak: 0.001 });
+  popup.tickFrame(0);
+  assert.equal(meterPercent(elements.meterFill), 0);
+  assert.equal(elements.clip.hidden, true);
+
+  port.emitMessage({ peak: 10 ** (-12 / 20) });
+  popup.tickFrame(16);
+  assert.ok(Math.abs(meterPercent(elements.meterFill) - 80) < 1e-6);
+
+  port.emitMessage({ peak: 10 ** (-3 / 20) });
+  popup.tickFrame(32);
+  assert.ok(Math.abs(meterPercent(elements.meterFill) - 95) < 1e-6);
+
+  port.emitMessage({ peak: 1 });
+  popup.tickFrame(48);
+  assert.ok(Math.abs(meterPercent(elements.meterFill) - 100) < 1e-6);
+  assert.equal(elements.clip.hidden, false);
+  assert.equal(elements.meter.getAttribute('aria-valuenow'), '0');
+});
+
+test('popup aggregates per-frame peaks and clears stale frame state on disconnect', async () => {
+  const popup = await loadPopupReady();
+  const { elements, listeners, connections } = popup;
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 0,
+      compatible: 0,
+      metered: 0,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    { tab: { id: 1 }, frameId: 0 },
+  );
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 1,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    { tab: { id: 1 }, frameId: 1 },
+  );
+  assert.equal(connections.length, 2);
+
+  connections[1].emitMessage({ peak: 1.2 });
+  popup.tickFrame(0);
+  assert.equal(meterPercent(elements.meterFill), 100);
+  assert.equal(elements.clip.hidden, false);
+  assert.equal(elements.meterPeak.hidden, false);
+
+  connections[1].disconnect();
+  assert.equal(elements.status.textContent, 'Start audio or video to hear the adjustment.');
+  assert.equal(meterPercent(elements.meterFill), 0);
+  assert.equal(elements.meterPeak.hidden, true);
+  assert.equal(elements.clip.hidden, true);
+
+  connections[0].emitMessage({ peak: 0.5 });
+  popup.tickFrame(16);
+  assert.ok(
+    Math.abs(meterPercent(elements.meterFill) - ((20 * Math.log10(0.5) + 60) / 60) * 100) < 1e-6,
+  );
+});
+
+test('popup shows unboosted metering hints for suspended and cross-origin audio', async () => {
+  const popup = await loadPopupReady();
+  const { elements, listeners } = popup;
+  const sender = { tab: { id: 1 }, frameId: 0 };
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 0,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: true,
+    },
+    sender,
+  );
+  assert.equal(elements.status.textContent, 'Click the player to enable live metering.');
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 0,
+      unroutedCors: 1,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    sender,
+  );
+  assert.equal(elements.status.textContent, 'Adjust volume to meter cross-origin audio.');
+
+  listeners.runtimeMessage(
+    { type: 'state-changed', tabId: 1, level: 200, auto: false },
+    {},
+  );
+  assert.equal(elements.status.textContent, '');
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 0,
+      unroutedCors: 1,
+      restrictedAfterRouting: false,
+      suspended: true,
+    },
+    sender,
+  );
+  assert.equal(elements.status.textContent, 'Click the player to enable audio processing.');
+});
+
+test('popup Pin opens the sidebar synchronously and Unpin closes it', async () => {
+  const popup = await loadPopupReady();
+  const { elements, actions } = popup;
+
+  assert.equal(elements.pin.textContent, 'Pin');
+  assert.equal(elements.pin.disabled, false);
+  elements.pin.emit('click');
+  assert.deepEqual(actions, ['sidebar-open', 'window-close']);
+
+  const sidebar = await loadPopupReady({ sidebar: true });
+  assert.equal(sidebar.elements.pin.textContent, 'Unpin');
+  assert.equal(sidebar.body.classList.contains('sidebar'), true);
+  sidebar.elements.pin.emit('click');
+  assert.deepEqual(sidebar.actions, ['sidebar-close']);
+
+  const restricted = await loadPopupReady({ sidebar: true, restricted: true });
+  assert.equal(restricted.elements.pin.disabled, false);
+  assert.equal(restricted.elements.level.disabled, true);
+  restricted.elements.pin.emit('click');
+  assert.deepEqual(restricted.actions, ['sidebar-close']);
+});
+
+test('popup resets meter state on rapid tab switches and ignores stale responses', async () => {
+  const popup = await loadPopupReady();
+  const { elements, listeners, connections } = popup;
+
+  listeners.runtimeMessage(
+    {
+      type: 'frame-status',
+      playing: 1,
+      compatible: 1,
+      metered: 1,
+      unroutedCors: 0,
+      restrictedAfterRouting: false,
+      suspended: false,
+    },
+    { tab: { id: 1 }, frameId: 0 },
+  );
+  connections[0].emitMessage({ peak: 1 });
+  popup.tickFrame(0);
+  assert.equal(elements.clip.hidden, false);
+  assert.notEqual(popup.frameCount(), 0);
+
+  popup.setDefer(true);
+  popup.setState(50, false);
+  listeners.activated({ tabId: 2, windowId: 1 });
+  assert.equal(connections[0].disconnected, true);
+  assert.equal(popup.frameCount(), 0);
+  assert.equal(meterPercent(elements.meterFill), 0);
+  assert.equal(elements.clip.hidden, true);
+
+  listeners.activated({ tabId: 3, windowId: 1 });
+  assert.equal(popup.resolveGetLevel(2, 50, false), true);
+  await settle();
+  await settle();
+  assert.equal(elements.level.value, '100');
+
+  assert.equal(popup.resolveGetLevel(3, 75, true), true);
+  await settle();
+  await settle();
+  assert.equal(elements.level.value, '75');
+  assert.equal(elements.level.disabled, true);
+  assert.equal(elements.value.value, 'Auto');
+
+  connections[0].emitMessage({ peak: 1 });
+  popup.tickFrame(100);
+  assert.equal(meterPercent(elements.meterFill), 0);
 });
 
 async function main() {

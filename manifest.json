@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tab Volume Booster",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Adjust the volume of compatible web audio and video players from 0% to 600% per tab.",
   "browser_specific_settings": {
     "gecko": {
@@ -44,6 +44,15 @@
       "16": "icon.svg",
       "32": "icon.svg"
     }
+  },
+  "sidebar_action": {
+    "default_title": "Tab Volume Booster",
+    "default_panel": "popup.html",
+    "default_icon": {
+      "16": "icon.svg",
+      "32": "icon.svg"
+    },
+    "open_at_install": false
   },
   "commands": {
     "_execute_action": {

@@ -1,12 +1,25 @@
 'use strict';
 
 const normalLevel = 100;
+const meterMinDb = -60;
+const peakHoldMs = 850;
+const clipHoldMs = 1500;
+
+const inSidebar = browser.extension?.getViews?.({ type: 'sidebar' })?.includes(window) === true;
+
 const slider = document.getElementById('level');
 const autoButton = document.getElementById('auto');
 const valueOutput = document.getElementById('value');
 const resetButton = document.getElementById('reset');
 const statusElement = document.getElementById('status');
+const meterElement = document.getElementById('meter');
+const meterFill = document.getElementById('meterFill');
+const meterPeak = document.getElementById('meterPeak');
+const clipElement = document.getElementById('clip');
+const pinButton = document.getElementById('pin');
 const frameStatuses = new Map();
+const framePorts = new Map();
+const framePeaks = new Map();
 
 let activeTabId;
 let activeWindowId;
@@ -14,6 +27,142 @@ let currentLevel = normalLevel;
 let currentAuto = false;
 let unavailablePage = false;
 let syncId = 0;
+let animationFrame = 0;
+let meterLevel = 0;
+let peakHold = 0;
+let peakHoldUntil = 0;
+let clipUntil = 0;
+
+if (inSidebar) document.body.classList.add('sidebar');
+pinButton.textContent = inSidebar ? 'Unpin' : 'Pin';
+pinButton.title = inSidebar ? 'Close the sidebar' : 'Open in the sidebar';
+
+function dbToPercent(db) {
+  const clamped = Math.max(meterMinDb, Math.min(0, db));
+  return ((clamped - meterMinDb) / -meterMinDb) * 100;
+}
+
+function amplitudeToPercent(amplitude) {
+  if (amplitude <= 0) return 0;
+  return dbToPercent(20 * Math.log10(amplitude));
+}
+
+function renderMeter(clipActive) {
+  const levelPercent = amplitudeToPercent(meterLevel);
+  meterFill.style.clipPath = `inset(0 ${100 - levelPercent}% 0 0)`;
+
+  const peakPercent = amplitudeToPercent(peakHold);
+  meterPeak.style.left = `${peakPercent}%`;
+  meterPeak.hidden = peakHold <= 0;
+
+  const levelDb = meterLevel > 0 ? 20 * Math.log10(meterLevel) : meterMinDb;
+  meterElement.setAttribute('aria-valuenow', String(Math.min(0, Math.round(levelDb))));
+  clipElement.hidden = !clipActive;
+}
+
+function animateMeter(now) {
+  animationFrame = 0;
+
+  let peak = 0;
+  for (const value of framePeaks.values()) {
+    if (value > peak) peak = value;
+  }
+
+  if (peak > meterLevel) meterLevel = peak;
+  else meterLevel = Math.max(peak, meterLevel * 0.9);
+  if (meterLevel < 0.001) meterLevel = 0;
+
+  if (peak >= peakHold) {
+    peakHold = peak;
+    peakHoldUntil = now + peakHoldMs;
+  } else if (now >= peakHoldUntil) {
+    peakHold = Math.max(peak, peakHold * 0.9);
+  }
+  if (peakHold < 0.001) peakHold = 0;
+
+  if (peak >= 1) clipUntil = now + clipHoldMs;
+  if (clipUntil && now >= clipUntil) clipUntil = 0;
+
+  renderMeter(clipUntil > 0);
+
+  if (meterLevel > 0 || peakHold > 0 || clipUntil > 0) {
+    animationFrame = requestAnimationFrame(animateMeter);
+  }
+}
+
+function startMeterAnimation() {
+  if (!animationFrame) animationFrame = requestAnimationFrame(animateMeter);
+}
+
+function aggregatePeak() {
+  let peak = 0;
+  for (const value of framePeaks.values()) {
+    if (value > peak) peak = value;
+  }
+  return peak;
+}
+
+function reflowMeter() {
+  const peak = aggregatePeak();
+  meterLevel = peak;
+  peakHold = peak;
+  peakHoldUntil = 0;
+  if (peak < 1) clipUntil = 0;
+  renderMeter(clipUntil > 0);
+  startMeterAnimation();
+}
+
+function resetMeter() {
+  const ports = [...framePorts.values()];
+  framePorts.clear();
+  framePeaks.clear();
+  frameStatuses.clear();
+
+  for (const port of ports) {
+    try {
+      port.disconnect();
+    } catch {
+      // The port may already be disconnected by the tab switch.
+    }
+  }
+
+  if (animationFrame) {
+    cancelAnimationFrame(animationFrame);
+    animationFrame = 0;
+  }
+  meterLevel = 0;
+  peakHold = 0;
+  peakHoldUntil = 0;
+  clipUntil = 0;
+  renderMeter(false);
+}
+
+function connectMeter(frameId) {
+  if (framePorts.has(frameId)) return;
+
+  let port;
+  try {
+    port = browser.tabs.connect(activeTabId, { frameId, name: 'meter' });
+  } catch {
+    return;
+  }
+
+  framePorts.set(frameId, port);
+  port.onMessage.addListener((message) => {
+    if (framePorts.get(frameId) !== port) return;
+    if (!message || typeof message.peak !== 'number' || !Number.isFinite(message.peak)) return;
+    framePeaks.set(frameId, Math.max(0, message.peak));
+    startMeterAnimation();
+  });
+  port.onDisconnect.addListener(() => {
+    if (framePorts.get(frameId) !== port) return;
+    framePorts.delete(frameId);
+    framePeaks.delete(frameId);
+    frameStatuses.delete(frameId);
+    renderStatus();
+    reflowMeter();
+  });
+}
 
 function render() {
   slider.value = currentLevel;
@@ -43,12 +192,16 @@ function renderStatus() {
 
   let playing = 0;
   let compatible = 0;
+  let metered = 0;
+  let unroutedCors = 0;
   let restrictedAfterRouting = false;
   let suspended = false;
 
   for (const frame of frameStatuses.values()) {
     playing += frame.playing;
     compatible += frame.compatible;
+    metered += frame.metered ?? 0;
+    unroutedCors += frame.unroutedCors ?? 0;
     restrictedAfterRouting ||= frame.restrictedAfterRouting;
     suspended ||= frame.suspended;
   }
@@ -62,6 +215,9 @@ function renderStatus() {
     message = 'Audio from this player is unavailable to the extension.';
   } else if ((currentAuto || currentLevel !== normalLevel) && suspended) {
     message = 'Click the player to enable audio processing.';
+  } else if (!currentAuto && currentLevel === normalLevel && metered === 0) {
+    if (suspended) message = 'Click the player to enable live metering.';
+    else if (unroutedCors > 0) message = 'Adjust volume to meter cross-origin audio.';
   }
   statusElement.textContent = message;
 }
@@ -93,7 +249,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
   if (message.type !== 'frame-status') return;
   if (sender.tab?.id !== activeTabId) return;
 
-  frameStatuses.set(sender.frameId ?? 0, message);
+  const frameId = sender.frameId ?? 0;
+  frameStatuses.set(frameId, message);
+  if (!unavailablePage) connectMeter(frameId);
   renderStatus();
 });
 
@@ -109,11 +267,19 @@ resetButton.addEventListener('click', () => {
   if (unavailablePage) return;
   sendState(normalLevel, false);
 });
+pinButton.addEventListener('click', () => {
+  if (inSidebar) {
+    browser.sidebarAction.close();
+  } else {
+    browser.sidebarAction.open();
+    window.close();
+  }
+});
 
 async function syncTab(tabId, focus = false) {
   const requestId = (syncId += 1);
   activeTabId = tabId;
-  frameStatuses.clear();
+  resetMeter();
 
   const response = await browser.runtime
     .sendMessage({ type: 'get-level', tabId })
@@ -127,6 +293,7 @@ async function syncTab(tabId, focus = false) {
     await browser.tabs.sendMessage(tabId, { type: 'query-status' });
     if (requestId !== syncId) return;
     unavailablePage = false;
+    for (const frameId of frameStatuses.keys()) connectMeter(frameId);
     renderState(level, auto);
     if (focus) {
       if (slider.disabled) autoButton.focus();
