@@ -8,7 +8,7 @@ The Firefox extension lives directly at the repository root so `manifest.json` c
 | --- | --- |
 | `manifest.json` | Firefox Manifest V3 definition (`strict_min_version: "142.0"`, `homepage_url`, `data_collection_permissions.required: ["none"]`, self-hosted `update_url` pointing at GitHub Releases `updates.json`, plus a `sidebar_action` that loads the same `popup.html` panel without opening at install). |
 | `background.js` | MV3 event page storing per-tab manual, Auto, and Normalize state, updating the toolbar badge, routing messages, injecting CORS headers on cross-origin media, and resolving cached update status. |
-| `content.js` | Content script injected into all HTTP(S) frames (`all_frames: true`, `run_at: "document_idle"`) to discover players, route Web Audio, apply Auto/Normalize processing, and stream output meter peaks to connected popup/sidebar ports. |
+| `content.js` | Content script injected into all HTTP(S) frames (`all_frames: true`, `run_at: "document_start"`) to discover players, route Web Audio, apply Auto/Normalize processing, and stream output meter peaks to connected popup/sidebar ports. |
 | `popup.html` / `popup.js` | Native `action` popup and `sidebar_action` panel with manual, Auto, and Normalize controls, Pin/Unpin, a live output meter, a multi-frame status and peak aggregator, and a version/update/GitHub footer. |
 | `icon.svg` | Toolbar and add-on icon. |
 | `sign.sh` | Local self-signing helper that opens an existing `web-ext-artifacts/*-<version>.xpi` in Firefox if the current `manifest.json` version is already signed; otherwise loads/prompts AMO credentials into gitignored `.env`, stages the 6 extension files in a temp directory, runs `npx web-ext sign --channel=unlisted`, and opens the signed `.xpi` in Firefox. |

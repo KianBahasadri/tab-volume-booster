@@ -14,22 +14,24 @@ Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes 
 
 ## In-Place `crossOrigin` Reload (`content.js`)
 
-`needsCorsReload(player)` returns `true` for a connected, eligible, unrouted cross-origin element (`url.protocol !== 'data:' && url.origin !== location.origin`) whose `crossOrigin === null` and whose current `currentSrc` has not already been attempted (`corsAttempted`, a `WeakMap<HTMLMediaElement, string>`).
+`needsCorsReload(player)` returns `true` for an eligible, unrouted cross-origin element (`url.protocol !== 'data:' && url.origin !== location.origin`) whose `crossOrigin === null` and whose current `currentSrc` has not already been attempted (`corsAttempted`, a `WeakMap<HTMLMediaElement, string>`).
 
 - While the tab is inactive (`auto === false && normalize === false && level === 100`), `refreshPlayers()` counts `needsCorsReload(player)` elements as compatible without reloading them, even when a popup or sidebar is metering the tab. Those players are reported as `unroutedCors` instead, so opening the meter can never call `enableCors()` or `player.load()` at unity.
 - Once active (`auto || normalize || level !== 100`), `enableCors(player)` records `currentSrc` in `corsAttempted`, snapshots `currentTime`, `playbackRate`, playing state, `currentSrc`, and the `preload` attribute, and adds the player to `reloading`. If `preload === 'none'`, it temporarily sets `preload = 'metadata'` so `player.load()` can reach `loadedmetadata`. `refreshPlayers()` keeps counting reloading players as active but does not route or re-reload them.
 - It sets `player.crossOrigin = 'use-credentials'`, calls `player.load()`, and listens for `loadedmetadata` plus capture-phase `error` (source child errors do not bubble).
-- `restorePlayback()` is shared by the CORS reload and the `error` rollback. It aborts if the element disconnects or `currentSrc` changes, re-applies `playbackRate`, and listens across `loadedmetadata`, `durationchange`, `loadeddata`, `canplay`, and `progress` for a seekable range covering the saved position. `canplay` makes a final clamped seek attempt; streams with a non-finite `duration` are treated as live and are not seeked.
+- `restorePlayback()` is shared by the CORS reload and the `error` rollback. It aborts if a previously connected element disconnects or `currentSrc` changes, re-applies `playbackRate`, and listens across `loadedmetadata`, `durationchange`, `loadeddata`, `canplay`, and `progress` for a seekable range covering the saved position. `canplay` makes a final clamped seek attempt; streams with a non-finite `duration` are treated as live and are not seeked.
 - A seek settles on `seeked` or when the position is within one second of the target; a short `canplay`/`playing` fallback prevents an unseekable reload from hanging. Only then is playback state applied: `player.play()` when previously playing, otherwise an explicit `player.pause()` so `<video autoplay>` cannot resume it. At that point `reloading` is cleared and status refreshed so the restored player can be routed immediately.
 - On the first `canplay`/`playing` after seeking, if the target is past one second and a site script has reset `currentTime` below one second, the saved position is re-applied once. A short retry window then removes temporary listeners and restores the original `preload` attribute.
 - On `error`: marks `unavailable.add(player)`, removes the `crossorigin` attribute, reloads, and reuses `restorePlayback()` so native playback resumes at the saved position without another CORS attempt.
 
 ## Player Discovery and Lazy Activation
 
-- `players` (`Set`), `watchedRoots` (`WeakSet`), `routed` (`WeakSet`), `unavailable` (`WeakSet`), `encrypted` (`WeakSet`), `corsAttempted` (`WeakMap`), and `reloading` (`WeakSet`) track frame-local state.
-- Nothing is observed on idle tabs (`auto === false && normalize === false && level === 100`) until `applyState` receives an active state, `query-status` arrives from the popup/sidebar, or a `meter` port connects. A port connection watches/rescans the root and forces a status report so existing players are discovered immediately.
+- `tracked` (`WeakSet`), `playerRefs` (`Set<WeakRef<HTMLMediaElement>>`), `playerCleanup` (`FinalizationRegistry`), `watchedRoots` (`WeakSet`), `routed` (`WeakSet`), `unavailable` (`WeakSet`), `encrypted` (`WeakSet`), `corsAttempted` (`WeakMap`), and `reloading` (`WeakSet`) track frame-local state without retaining disconnected players past GC.
+- At `document_start`, `hookMediaPlay()` wraps `window.wrappedJSObject.HTMLMediaElement.prototype.play` via Firefox's `exportFunction` so detached elements (`new Audio()`, `document.createElement('audio')` never appended to the DOM, such as Gemini Notebook Audio Overviews) and elements inside closed shadow roots are tracked via `trackPlayer(player)` as soon as `.play()` is called—even while the tab is still idle.
+- `trackPlayer(player)` registers a `WeakRef` + `FinalizationRegistry` entry and attaches `mediaEvents` listeners directly on the element so detached players still report `loadeddata`/`playing`/`pause`/`ended`/`emptied`/`encrypted` transitions.
+- DOM observation remains lazy on idle tabs (`auto === false && normalize === false && level === 100`): `watchRoot(document)` does not run (and `onMediaEvent` / `hookMediaPlay` skip `refreshPlayers()`) until `applyState` receives an active state, `query-status` arrives from the popup/sidebar, or a `meter` port connects. A port connection watches/rescans the root and forces a status report so existing players are discovered immediately.
 - `watchRoot(root)` attaches capture-phase listeners for `playing`, `loadeddata`, `pause`, `ended`, `emptied`, and `encrypted`, starts `MutationObserver` (`{ childList: true, subtree: true }`), and runs `findPlayers(root)`.
-- `findPlayers(root)` traverses `root.querySelectorAll('*')`, records `HTMLMediaElement` instances, and recursively watches open `element.shadowRoot` trees.
+- `findPlayers(root)` traverses `root.querySelectorAll('*')`, tracks `HTMLMediaElement` instances via `trackPlayer(element)`, and recursively watches open `element.shadowRoot` trees.
 
 ## Web Audio Graph, Auto Maximizer, and Normalize Compression
 
@@ -57,7 +59,7 @@ Each frame's `content.js` discovers `HTMLMediaElement` nodes locally and routes 
 ## Remaining Browser Limitations
 
 - **DRM / EME streams** (`player.mediaKeys` or `encrypted` event) cannot be accessed by Web Audio.
-- **Closed shadow roots** (`element.shadowRoot === null`) are invisible to content scripts.
+- **Detached or closed-shadow autoplay without `.play()`:** Elements never inserted into an open DOM tree that start playback without calling `HTMLMediaElement.prototype.play()` are invisible to content scripts.
 - **Players already routed through Web Audio** are skipped (`mozAudioCaptured` or `createMediaElementSource` error).
 - **Cross-origin non-CORS media at manual `100%` with both toggles off:** It stays on native playback with no `crossOrigin` reload, so it cannot be routed for live metering; the popup shows `Adjust volume to meter cross-origin audio.` Boosting the tab or enabling Auto/Normalize performs the usual CORS reload and restore.
 - **Pre-install cached media:** If a tab loaded cross-origin media before the extension was active (so `Vary: Origin` was not cached), the initial `enableCors` reload can hit a stale non-CORS cache entry and fall back to native playback; reloading the page fixes it.

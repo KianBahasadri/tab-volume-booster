@@ -27,7 +27,9 @@
   const autoMakeupGain = 2.5;
   const meterSampleMs = 35;
   const mediaEvents = ['playing', 'loadeddata', 'pause', 'ended', 'emptied', 'encrypted'];
-  const players = new Set();
+  const tracked = new WeakSet();
+  const playerRefs = new Set();
+  const playerCleanup = new FinalizationRegistry((ref) => playerRefs.delete(ref));
   const meterPorts = new Set();
   const watchedRoots = new WeakSet();
   const routed = new WeakSet();
@@ -103,6 +105,7 @@
     const savedTime = player.currentTime;
     const savedRate = player.playbackRate;
     const wasPlaying = !player.paused && !player.ended;
+    const wasConnected = player.isConnected;
     const originalSrc = player.currentSrc;
     const originalPreload = player.getAttribute('preload');
     const restoreEvents = ['loadedmetadata', 'durationchange', 'loadeddata', 'canplay', 'progress', 'seeked', 'playing'];
@@ -142,7 +145,7 @@
       }
 
       function isStale() {
-        if (!player.isConnected) return true;
+        if (wasConnected && !player.isConnected) return true;
         return player.currentSrc !== originalSrc;
       }
 
@@ -375,7 +378,12 @@
   }
 
   function hasPlayingRoutedPlayer() {
-    for (const player of players) {
+    for (const ref of playerRefs) {
+      const player = ref.deref();
+      if (!player) {
+        playerRefs.delete(ref);
+        continue;
+      }
       if (!routed.has(player)) continue;
       if (player.paused || player.ended) continue;
       if (player.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) continue;
@@ -549,9 +557,10 @@
     let routablePlaying = 0;
     let restrictedAfterRouting = false;
 
-    for (const player of players) {
-      if (!player.isConnected) {
-        players.delete(player);
+    for (const ref of playerRefs) {
+      const player = ref.deref();
+      if (!player) {
+        playerRefs.delete(ref);
         continue;
       }
       if (reloading.has(player)) {
@@ -611,6 +620,38 @@
     }
   }
 
+  function trackPlayer(player) {
+    if (tracked.has(player)) return;
+    tracked.add(player);
+    const ref = new WeakRef(player);
+    playerRefs.add(ref);
+    playerCleanup.register(player, ref);
+    for (const type of mediaEvents) player.addEventListener(type, onMediaEvent);
+  }
+
+  function hookMediaPlay() {
+    if (typeof exportFunction !== 'function') return;
+    try {
+      const pageProto = window.wrappedJSObject?.HTMLMediaElement?.prototype;
+      const origPlay = pageProto?.play;
+      if (typeof origPlay !== 'function') return;
+
+      exportFunction(
+        function play() {
+          const isMedia = this instanceof HTMLMediaElement;
+          if (isMedia) trackPlayer(this);
+          const result = origPlay.call(this);
+          if (isMedia && watchedRoots.has(document)) refreshPlayers();
+          return result;
+        },
+        pageProto,
+        { defineAs: 'play' }
+      );
+    } catch {
+      // Ignore restricted or non-HTML frames where the prototype cannot be wrapped.
+    }
+  }
+
   function onMediaEvent(event) {
     const player = event.target;
     if (!(player instanceof HTMLMediaElement)) return;
@@ -620,8 +661,8 @@
       encrypted.delete(player);
       resetAutoTracker();
     }
-    players.add(player);
-    refreshPlayers();
+    trackPlayer(player);
+    if (watchedRoots.has(document)) refreshPlayers();
   }
 
   function watchRoot(root) {
@@ -633,7 +674,7 @@
 
   function findPlayers(root) {
     function inspect(element) {
-      if (element instanceof HTMLMediaElement) players.add(element);
+      if (element instanceof HTMLMediaElement) trackPlayer(element);
       const shadow = element.shadowRoot;
       if (shadow && !watchedRoots.has(shadow)) watchRoot(shadow);
     }
@@ -651,7 +692,7 @@
           elementsChanged = true;
         }
       }
-      if (change.removedNodes.length && players.size) elementsChanged = true;
+      if (change.removedNodes.length && playerRefs.size) elementsChanged = true;
     }
     if (elementsChanged) refreshPlayers();
   });
@@ -737,6 +778,8 @@
         .catch(() => {});
     }
   });
+
+  hookMediaPlay();
 
   browser.runtime
     .sendMessage({ type: 'get-level' })
