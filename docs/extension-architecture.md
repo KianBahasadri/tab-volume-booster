@@ -18,17 +18,19 @@ The Firefox extension lives directly at the repository root so `manifest.json` c
 
 - `permissions`: `storage` (for `browser.storage.session`), `webRequest`, and `webRequestBlocking` (supported by Firefox in MV3 for `onHeadersReceived` header modification).
 - `host_permissions`: `http://*/*`, `https://*/*` (granted at install time in Firefox ≥ 127; needed for `content_scripts` and `webRequest` interception).
-- The `tabs` permission is intentionally omitted: `tabs.query({ active: true, currentWindow: true })`, `tabs.sendMessage()`, `tabs.connect()`, `tabs.onRemoved`, `tabs.onActivated`, and `tabs.onUpdated` do not require it because the extension never reads tab URLs or titles.
+- The `tabs` permission is intentionally omitted: `tabs.query({ active: true, currentWindow: true })`, `tabs.get()`, `tabs.sendMessage()`, `tabs.connect()`, `tabs.onRemoved`, `tabs.onActivated`, and `tabs.onUpdated` do not require it (`host_permissions` already grants `tab.url` on HTTP(S) origins).
 - `sidebar_action` adds no permission. The panel loads `popup.html` itself; `popup.js` detects the sidebar view via `browser.extension.getViews({ type: 'sidebar' })` and switches to fluid width and an **Unpin** label.
 
-## Per-Tab State and Event Page Persistence
+## Per-Tab and Per-Site State Persistence
 
-`background.js` keeps non-default manual levels (`level !== 100`, integer `0`–`600`) in an in-memory `Map<tabId, number>`, Auto-enabled tabs in a `Set<tabId>`, and Normalize-enabled tabs in another `Set<tabId>`. It mirrors them to `browser.storage.session` under `tabLevels`, `autoTabs`, and `normalizeTabs`, alongside the `corsTabs` set used for cross-origin header injection; see [cors-and-audio-routing.md](cors-and-audio-routing.md).
+`background.js` keeps active per-tab state in memory (`levels` `Map<tabId, number>`, `autoTabs` `Set<tabId>`, `normalizeTabs` `Set<tabId>`, `corsTabs` `Set<tabId>`, and `tabOrigins` `Map<tabId, string>`) mirrored to `browser.storage.session`, plus persistent per-origin preferences (`siteStates` `Map<origin, { level, auto, normalize }>`) stored in `browser.storage.local` under `siteStates`.
 
-- On event-page startup, `ready` hydrates `levels`, `autoTabs`, `normalizeTabs`, and `corsTabs` once from `browser.storage.session` and flips `hydrated = true`.
+- On event-page startup, `ready` hydrates both session state and `siteStates` once and flips `hydrated = true`.
 - A tab is actively processed when `autoTabs.has(tabId) || normalizeTabs.has(tabId) || levels.has(tabId)`. Turning Auto or Normalize on also marks the tab for CORS handling.
-- `tabs.onRemoved` deletes the closed tab's entries from `levels`, `autoTabs`, `normalizeTabs`, and `corsTabs`, then persists the updated state.
-- `updateBadge(tabId, level, auto, normalize)` displays `AUTO` on a `#2456a3` badge when Auto is on, `${level}%` for a non-default manual level, `NORM` at manual `100%` with Normalize on, and clears the badge only when Auto and Normalize are off at manual `100%`. When the top frame (`sender.frameId === 0`) requests state after navigation, the badge is re-applied for any active tab.
+- Every `set-state` on an HTTP(S) tab also saves `{ level, auto, normalize }` for that tab's origin in `siteStates` (persisted to `browser.storage.local`). Resetting to `{ level: 100, auto: false, normalize: false }` deletes that origin's saved entry.
+- When a top frame (`sender.frameId === 0`) requests `get-level` on a new tab or after navigating to a different origin, `background.js` loads that origin's saved preference from `siteStates` (or defaults to `100%` off) and updates the tab badge and `corsTabs` accordingly. Navigating within the same origin preserves the tab's current state.
+- `tabs.onRemoved` deletes the closed tab's session entries (`levels`, `autoTabs`, `normalizeTabs`, `corsTabs`, `tabOrigins`) without removing saved `siteStates`.
+- `updateBadge(tabId, level, auto, normalize)` displays `AUTO` on a `#2456a3` badge when Auto is on, `${level}%` for a non-default manual level, `NORM` at manual `100%` with Normalize on, and clears the badge only when Auto and Normalize are off at manual `100%`.
 
 ## Message Flow
 

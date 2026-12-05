@@ -6,6 +6,8 @@ const storageKey = 'tabLevels';
 const autoStorageKey = 'autoTabs';
 const normalizeStorageKey = 'normalizeTabs';
 const corsStorageKey = 'corsTabs';
+const originStorageKey = 'tabOrigins';
+const siteStorageKey = 'siteStates';
 const updateCacheKey = 'updateStatus';
 const updateSuccessTtlMs = 60 * 60 * 1000;
 const updateFailureTtlMs = 5 * 60 * 1000;
@@ -14,6 +16,8 @@ const levels = new Map();
 const autoTabs = new Set();
 const normalizeTabs = new Set();
 const corsTabs = new Set();
+const tabOrigins = new Map();
+const siteStates = new Map();
 
 let hydrated = false;
 let updateCheckPromise = null;
@@ -133,8 +137,54 @@ async function getUpdateStatus() {
 function getOrigin(url) {
   if (!url) return '';
   try {
-    const origin = new URL(url).origin;
-    return origin === 'null' ? '' : origin;
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin === 'null' ? '' : parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function isActiveState(level, auto, normalize) {
+  return auto || normalize || level !== normalLevel;
+}
+
+function applyTabState(tabId, level, auto, normalize, clearCorsWhenInactive = false) {
+  if (level === normalLevel) {
+    levels.delete(tabId);
+  } else {
+    levels.set(tabId, level);
+    corsTabs.add(tabId);
+  }
+
+  if (auto) {
+    autoTabs.add(tabId);
+    corsTabs.add(tabId);
+  } else {
+    autoTabs.delete(tabId);
+  }
+
+  if (normalize) {
+    normalizeTabs.add(tabId);
+    corsTabs.add(tabId);
+  } else {
+    normalizeTabs.delete(tabId);
+  }
+
+  if (clearCorsWhenInactive && !isActiveState(level, auto, normalize)) {
+    corsTabs.delete(tabId);
+  }
+}
+
+async function resolveTabOrigin(tabId) {
+  const known = tabOrigins.get(tabId);
+  if (known) return known;
+  if (typeof browser.tabs?.get !== 'function') return '';
+  try {
+    const tab = await browser.tabs.get(tabId);
+    const origin = getOrigin(tab?.url);
+    if (origin) tabOrigins.set(tabId, origin);
+    return origin;
   } catch {
     return '';
   }
@@ -175,9 +225,21 @@ async function saveState() {
       [autoStorageKey]: [...autoTabs],
       [normalizeStorageKey]: [...normalizeTabs],
       [corsStorageKey]: [...corsTabs],
+      [originStorageKey]: Object.fromEntries(tabOrigins),
     });
   } catch {
     // Keep in-memory state working even if session storage is unavailable.
+  }
+}
+
+async function saveSiteStates() {
+  if (!browser.storage?.local) return;
+  try {
+    await browser.storage.local.set({
+      [siteStorageKey]: Object.fromEntries(siteStates),
+    });
+  } catch {
+    // Keep in-memory site defaults working even if local storage is unavailable.
   }
 }
 
@@ -207,9 +269,15 @@ async function broadcastState(tabId, level, auto, normalize) {
   ]);
 }
 
-const ready = browser.storage.session
-  .get([storageKey, autoStorageKey, normalizeStorageKey, corsStorageKey])
-  .then((data) => {
+const ready = Promise.all([
+  browser.storage.session
+    .get([storageKey, autoStorageKey, normalizeStorageKey, corsStorageKey, originStorageKey])
+    .catch(() => ({})),
+  browser.storage?.local
+    ? browser.storage.local.get([siteStorageKey]).catch(() => ({}))
+    : Promise.resolve({}),
+])
+  .then(([data, localData]) => {
     const saved = data[storageKey];
     if (saved && typeof saved === 'object') {
       for (const [id, value] of Object.entries(saved)) {
@@ -250,6 +318,34 @@ const ready = browser.storage.session
         if (Number.isInteger(tabId) && tabId >= 0) corsTabs.add(tabId);
       }
     }
+
+    const savedOrigins = data[originStorageKey];
+    if (savedOrigins && typeof savedOrigins === 'object') {
+      for (const [id, value] of Object.entries(savedOrigins)) {
+        const tabId = Number(id);
+        const origin = getOrigin(value);
+        if (Number.isInteger(tabId) && tabId >= 0 && origin) tabOrigins.set(tabId, origin);
+      }
+    }
+
+    const savedSites = localData[siteStorageKey];
+    if (savedSites && typeof savedSites === 'object') {
+      for (const [rawOrigin, entry] of Object.entries(savedSites)) {
+        const origin = getOrigin(rawOrigin);
+        if (!origin || !entry || typeof entry !== 'object') continue;
+        const level = entry.level;
+        const auto = entry.auto;
+        const normalize = entry.normalize;
+        if (
+          isValidLevel(level) &&
+          typeof auto === 'boolean' &&
+          typeof normalize === 'boolean' &&
+          isActiveState(level, auto, normalize)
+        ) {
+          siteStates.set(origin, { level, auto, normalize });
+        }
+      }
+    }
   })
   .catch(() => {})
   .finally(() => {
@@ -267,7 +363,13 @@ function handleHeaders(details) {
   // Keep non-CORS and CORS cache entries separate so reloading with crossOrigin hits the network.
   ensureVaryOrigin(headers);
 
-  if (levels.has(details.tabId) || autoTabs.has(details.tabId) || corsTabs.has(details.tabId)) {
+  if (
+    levels.has(details.tabId) ||
+    autoTabs.has(details.tabId) ||
+    normalizeTabs.has(details.tabId) ||
+    corsTabs.has(details.tabId) ||
+    siteStates.has(requestOrigin)
+  ) {
     setHeader(headers, 'Access-Control-Allow-Origin', requestOrigin);
     setHeader(headers, 'Access-Control-Allow-Credentials', 'true');
   }
@@ -287,7 +389,10 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
   const removedAuto = autoTabs.delete(tabId);
   const removedNormalize = normalizeTabs.delete(tabId);
   const removedCors = corsTabs.delete(tabId);
-  if (removedLevel || removedAuto || removedNormalize || removedCors) await saveState();
+  const removedOrigin = tabOrigins.delete(tabId);
+  if (removedLevel || removedAuto || removedNormalize || removedCors || removedOrigin) {
+    await saveState();
+  }
 });
 
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -302,15 +407,43 @@ browser.runtime.onMessage.addListener((message, sender) => {
     }
 
     return ready.then(async () => {
+      let stateChanged = false;
+      if (sender.frameId === 0) {
+        const origin = getOrigin(sender.url || sender.tab?.url);
+        const previousOrigin = tabOrigins.get(tabId);
+        if (origin) {
+          tabOrigins.set(tabId, origin);
+          const originChanged = previousOrigin && previousOrigin !== origin;
+          const isNewTab =
+            !previousOrigin &&
+            !isActiveState(
+              levels.get(tabId) ?? normalLevel,
+              autoTabs.has(tabId),
+              normalizeTabs.has(tabId),
+            );
+          if (originChanged || isNewTab) {
+            const saved = siteStates.get(origin) ?? {
+              level: normalLevel,
+              auto: false,
+              normalize: false,
+            };
+            applyTabState(tabId, saved.level, saved.auto, saved.normalize, true);
+            stateChanged = true;
+          }
+        }
+      }
+
       const level = levels.get(tabId) ?? normalLevel;
       const auto = autoTabs.has(tabId);
       const normalize = normalizeTabs.has(tabId);
       if (sender.frameId === 0) {
-        if (auto || normalize || level !== normalLevel) {
+        if (isActiveState(level, auto, normalize)) {
           await updateBadge(tabId, level, auto, normalize);
-        } else if (corsTabs.delete(tabId)) {
-          await saveState();
+        } else {
+          if (corsTabs.delete(tabId)) stateChanged = true;
+          await updateBadge(tabId, normalLevel, false, false);
         }
+        if (stateChanged) await saveState();
       }
       return { level, auto, normalize };
     });
@@ -335,25 +468,17 @@ browser.runtime.onMessage.addListener((message, sender) => {
       const previousAuto = autoTabs.has(tabId);
       const previousNormalize = normalizeTabs.has(tabId);
 
-      if (value === normalLevel) {
-        levels.delete(tabId);
-      } else {
-        levels.set(tabId, value);
-        corsTabs.add(tabId);
-      }
+      applyTabState(tabId, value, auto, normalize);
 
-      if (auto) {
-        autoTabs.add(tabId);
-        corsTabs.add(tabId);
-      } else {
-        autoTabs.delete(tabId);
-      }
-
-      if (normalize) {
-        normalizeTabs.add(tabId);
-        corsTabs.add(tabId);
-      } else {
-        normalizeTabs.delete(tabId);
+      const origin = await resolveTabOrigin(tabId);
+      let siteChanged = false;
+      if (origin) {
+        if (isActiveState(value, auto, normalize)) {
+          siteStates.set(origin, { level: value, auto, normalize });
+          siteChanged = true;
+        } else if (siteStates.delete(origin)) {
+          siteChanged = true;
+        }
       }
 
       const changed =
@@ -362,6 +487,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
         previousNormalize !== normalize;
       await Promise.all([
         saveState(),
+        siteChanged ? saveSiteStates() : undefined,
         updateBadge(tabId, value, auto, normalize),
         changed ? broadcastState(tabId, value, auto, normalize) : undefined,
       ]);

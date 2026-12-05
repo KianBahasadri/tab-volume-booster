@@ -23,12 +23,15 @@
   const normalizeAttackSeconds = 0.015;
   const normalizeReleaseSeconds = 0.5;
   const manualNormalizeTargetDb = -18.5;
-  const autoNormalizeTargetDb = -10.0;
+  const autoNormalizeTargetDb = -8.5;
   const manualNormalizeMinGain = 0.2;
   const manualNormalizeMaxGain = 14;
   const autoNormalizeMinGain = 0.2;
   const autoNormalizeMaxGain = 24;
-  const autoMakeupGain = 1.75;
+  const autoMakeupGain = 1.85;
+  const maxSoftClipDrive = 1.25;
+  const maxSoftClipKnee = 0.78;
+  const maxSoftClipCeiling = 0.97;
   const meterSampleMs = 35;
   const mediaEvents = ['playing', 'loadeddata', 'pause', 'ended', 'emptied', 'encrypted'];
   const tracked = new WeakSet();
@@ -52,6 +55,7 @@
   let compressor;
   let gain;
   let limiter;
+  let shaper;
   let outputAnalyser;
   let meterSamples;
   let normalizerGain = 1;
@@ -303,8 +307,6 @@
     normalizerGain = 1;
 
     compressor = audioContext.createDynamicsCompressor();
-    applyCompressor();
-
     gain = audioContext.createGain();
     gain.gain.value = gainTarget();
 
@@ -315,6 +317,10 @@
     limiter.attack.value = 0;
     limiter.release.value = 0.04;
 
+    shaper = audioContext.createWaveShaper();
+    shaper.oversample = '2x';
+    applyDynamics();
+
     outputAnalyser = audioContext.createAnalyser();
     outputAnalyser.fftSize = 2048;
     meterSamples = new Float32Array(outputAnalyser.fftSize);
@@ -323,7 +329,8 @@
     normalizer.connect(compressor);
     compressor.connect(gain);
     gain.connect(limiter);
-    limiter.connect(outputAnalyser);
+    limiter.connect(shaper);
+    shaper.connect(outputAnalyser);
     outputAnalyser.connect(audioContext.destination);
     audioContext.addEventListener('statechange', () => refreshPlayers());
     if (auto && !normalize) resetAutoTracker();
@@ -344,13 +351,48 @@
     return level / normalLevel;
   }
 
-  function applyCompressor() {
-    if (!compressor) return;
-    compressor.threshold.value = normalize ? -12 : 0;
-    compressor.knee.value = normalize ? 8 : 0;
-    compressor.ratio.value = normalize ? 4 : 1;
-    compressor.attack.value = normalize ? 0.005 : 0.003;
-    compressor.release.value = normalize ? 0.16 : 0.1;
+  function buildSoftClipCurve(drive, knee, ceiling) {
+    const size = 2048;
+    const curve = new Float32Array(size);
+    const headroom = ceiling - knee;
+    for (let i = 0; i < size; i += 1) {
+      const x = ((i * 2) / (size - 1) - 1) * drive;
+      const ax = Math.abs(x);
+      if (ax <= knee) {
+        curve[i] = x;
+      } else {
+        curve[i] = Math.sign(x) * (knee + headroom * Math.tanh((ax - knee) / headroom));
+      }
+    }
+    return curve;
+  }
+
+  let softClipCurve;
+
+  function applyDynamics() {
+    if (compressor) {
+      const heavy = auto && normalize;
+      compressor.threshold.value = normalize ? (heavy ? -14 : -12) : 0;
+      compressor.knee.value = normalize ? 8 : 0;
+      compressor.ratio.value = normalize ? (heavy ? 5 : 4) : 1;
+      compressor.attack.value = normalize ? (heavy ? 0.003 : 0.005) : 0.003;
+      compressor.release.value = normalize ? (heavy ? 0.12 : 0.16) : 0.1;
+    }
+    if (limiter) {
+      limiter.threshold.value = auto && normalize ? -0.5 : -2.5;
+    }
+    if (shaper) {
+      if (auto && normalize) {
+        softClipCurve ??= buildSoftClipCurve(
+          maxSoftClipDrive,
+          maxSoftClipKnee,
+          maxSoftClipCeiling,
+        );
+        shaper.curve = softClipCurve;
+      } else {
+        shaper.curve = null;
+      }
+    }
   }
 
   function resetAutoTracker() {
@@ -363,7 +405,7 @@
   }
 
   function applyMode(wasAuto, wasNormalize) {
-    applyCompressor();
+    applyDynamics();
     if (!gain || !normalizer) return;
 
     if (auto && !normalize && (!wasAuto || wasNormalize)) resetAutoTracker();

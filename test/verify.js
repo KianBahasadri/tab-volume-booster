@@ -282,6 +282,14 @@ class FakeCompressorNode extends FakeAudioNode {
   }
 }
 
+class FakeWaveShaperNode extends FakeAudioNode {
+  constructor(context) {
+    super(context, 'shaper');
+    this.curve = null;
+    this.oversample = 'none';
+  }
+}
+
 class FakeAudioContext extends FakeEventTarget {
   constructor() {
     super();
@@ -305,6 +313,12 @@ class FakeAudioContext extends FakeEventTarget {
 
   createDynamicsCompressor() {
     const node = new FakeCompressorNode(this);
+    this.nodes.push(node);
+    return node;
+  }
+
+  createWaveShaper() {
+    const node = new FakeWaveShaperNode(this);
     this.nodes.push(node);
     return node;
   }
@@ -405,6 +419,7 @@ function loadContent(state = { level: 100, auto: false, normalize: false }) {
           '  get compressor() { return compressor; },',
           '  get gain() { return gain; },',
           '  get limiter() { return limiter; },',
+          '  get shaper() { return shaper; },',
           '  get level() { return level; },',
           '};',
           '})();',
@@ -457,7 +472,7 @@ function test(name, callback) {
   tests.push({ name, callback });
 }
 
-test('content routes through analyser, normalizer, compressor, gain, limiter, and output analyser', () => {
+test('content routes through analyser, normalizer, compressor, gain, limiter, shaper, and output analyser', () => {
   const { content } = loadContent();
   const player = addPlayingPlayer(content);
 
@@ -470,6 +485,7 @@ test('content routes through analyser, normalizer, compressor, gain, limiter, an
   const compressor = content.compressor;
   const gain = content.gain;
   const limiter = content.limiter;
+  const shaper = content.shaper;
   const outputAnalyser = content.outputAnalyser;
 
   assert.equal(source.player, player);
@@ -478,10 +494,14 @@ test('content routes through analyser, normalizer, compressor, gain, limiter, an
   assert.deepEqual(normalizer.connections, [compressor]);
   assert.deepEqual(compressor.connections, [gain]);
   assert.deepEqual(gain.connections, [limiter]);
-  assert.deepEqual(limiter.connections, [outputAnalyser]);
+  assert.deepEqual(limiter.connections, [shaper]);
+  assert.deepEqual(shaper.connections, [outputAnalyser]);
   assert.deepEqual(outputAnalyser.connections, [context.destination]);
   assert.equal(context.nodes.filter((node) => node.type === 'analyser').length, 2);
   assert.equal(context.nodes.filter((node) => node.type === 'compressor').length, 2);
+  assert.equal(context.nodes.filter((node) => node.type === 'shaper').length, 1);
+  assert.equal(shaper.oversample, '2x');
+  assert.equal(shaper.curve, null);
   assert.equal(analyser.fftSize, 2048);
   assert.equal(outputAnalyser.fftSize, 2048);
   assert.equal(limiter.threshold.value, -2.5);
@@ -496,7 +516,7 @@ test('content routes through analyser, normalizer, compressor, gain, limiter, an
   assert.notEqual(content.loudnessTimer, 0);
 });
 
-test('content bypasses the compressor when Normalize is off and activates it when on', () => {
+test('content bypasses the compressor when Normalize is off and activates shaper only in Auto + Normalize', () => {
   const { content } = loadContent();
   addPlayingPlayer(content);
 
@@ -510,18 +530,26 @@ test('content bypasses the compressor when Normalize is off and activates it whe
   assert.equal(compressor.ratio.value, 4);
   assert.equal(compressor.attack.value, 0.005);
   assert.equal(compressor.release.value, 0.16);
+  assert.equal(content.limiter.threshold.value, -2.5);
+  assert.equal(content.shaper.curve, null);
 
   content.applyState(100, false, false);
   assert.equal(compressor.threshold.value, 0);
   assert.equal(compressor.knee.value, 0);
   assert.equal(compressor.ratio.value, 1);
+  assert.equal(content.shaper.curve, null);
 
   content.applyState(100, true, true);
-  assert.equal(compressor.ratio.value, 4);
-  assert.equal(content.gain.gain.value, 1.75);
+  assert.equal(compressor.threshold.value, -14);
+  assert.equal(compressor.ratio.value, 5);
+  assert.equal(content.limiter.threshold.value, -0.5);
+  assert.equal(content.gain.gain.value, 1.85);
+  assert.ok(ArrayBuffer.isView(content.shaper.curve) && content.shaper.curve.length === 2048);
 
   content.applyState(100, true, false);
   assert.equal(compressor.ratio.value, 1);
+  assert.equal(content.limiter.threshold.value, -2.5);
+  assert.equal(content.shaper.curve, null);
   assert.equal(content.gain.gain.value, 1);
 });
 
@@ -911,26 +939,27 @@ test('content Manual + Normalize gates below -45 dBFS and keeps 0% strict silenc
   assert.equal(timers.intervalCount(), 0);
 });
 
-test('content Auto + Normalize targets -10 dBFS and applies 1.75x makeup gain', () => {
+test('content Auto + Normalize targets -8.5 dBFS and applies 1.85x makeup gain with soft clipper', () => {
   const { content } = loadContent();
   addPlayingPlayer(content);
   content.applyState(100, true, true);
-  assert.equal(content.gain.gain.value, 1.75);
-  assert.equal(content.compressor.ratio.value, 4);
+  assert.equal(content.gain.gain.value, 1.85);
+  assert.equal(content.compressor.ratio.value, 5);
+  assert.ok(ArrayBuffer.isView(content.shaper.curve) && content.shaper.curve.length === 2048);
   assert.notEqual(content.loudnessTimer, 0);
 
   setAnalyserDb(content.inputAnalyser, -36);
   content.sampleLoudness();
-  assert.ok(Math.abs(content.normalizerGain - 10 ** (26 / 20)) < 1e-4);
+  assert.ok(Math.abs(content.normalizerGain - 10 ** (27.5 / 20)) < 1e-4);
   assert.equal(lastTargetEvent(content.normalizer).constant, 0.5);
 
   setAnalyserDb(content.inputAnalyser, -6);
   content.sampleLoudness();
-  assert.ok(Math.abs(content.normalizerGain - 10 ** (-4 / 20)) < 1e-5);
+  assert.ok(Math.abs(content.normalizerGain - 10 ** (-2.5 / 20)) < 1e-5);
   assert.equal(lastTargetEvent(content.normalizer).constant, 0.015);
   const preCompressorDb = -6 + 20 * Math.log10(content.normalizerGain);
-  assert.ok(Math.abs(preCompressorDb + 10) < 0.1);
-  assert.equal(content.gain.gain.value, 1.75);
+  assert.ok(Math.abs(preCompressorDb + 8.5) < 0.1);
+  assert.equal(content.gain.gain.value, 1.85);
 });
 
 test('content leaves 0% silent in every mode and 100% inactive without Normalize', () => {
@@ -996,7 +1025,7 @@ test('content switches among all four modes without reloading or resetting playb
   assert.equal(content.normalizerGain, 20);
 
   content.applyState(100, true, true);
-  assert.equal(content.gain.gain.value, 1.75);
+  assert.equal(content.gain.gain.value, 1.85);
   setAnalyserDb(content.inputAnalyser, -40);
   content.sampleLoudness();
   assert.ok(Math.abs(content.normalizerGain - 24) < 1e-6);
@@ -1202,6 +1231,8 @@ test('skips seeking on live streams with an unbounded duration', () => {
 
 function loadBackground(initialStorage = {}, options = {}) {
   const storage = structuredClone(initialStorage);
+  const localStorage = structuredClone(options.localStorage ?? {});
+  const tabUrls = new Map(Object.entries(options.tabUrls ?? {}).map(([k, v]) => [Number(k), v]));
   const listeners = {};
   const badges = new Map();
   const tabMessages = [];
@@ -1244,6 +1275,18 @@ function loadBackground(initialStorage = {}, options = {}) {
             Object.assign(storage, structuredClone(values));
           },
         },
+        local: {
+          async get(keys) {
+            const result = {};
+            for (const key of keys) {
+              if (key in localStorage) result[key] = structuredClone(localStorage[key]);
+            }
+            return result;
+          },
+          async set(values) {
+            Object.assign(localStorage, structuredClone(values));
+          },
+        },
       },
       action: {
         async setBadgeText({ tabId, text }) {
@@ -1257,6 +1300,10 @@ function loadBackground(initialStorage = {}, options = {}) {
         },
       },
       tabs: {
+        async get(tabId) {
+          if (!tabUrls.has(tabId)) throw new Error(`Unknown tab ${tabId}`);
+          return { id: tabId, url: tabUrls.get(tabId) };
+        },
         onRemoved: {
           addListener(listener) {
             listeners.tabRemoved = listener;
@@ -1295,6 +1342,8 @@ function loadBackground(initialStorage = {}, options = {}) {
 
   return {
     storage,
+    localStorage,
+    tabUrls,
     listeners,
     badges,
     tabMessages,
@@ -2737,9 +2786,65 @@ test('content routes detached media players without requiring DOM connection', (
   assert.equal(status.compatible, 1);
 });
 
-test('manifest version is 2.4.2', () => {
+test('background saves per-site settings in local storage and restores them on revisit', async () => {
+  const first = loadBackground({}, { tabUrls: { 10: 'https://notebook.google.com/notebook/abc' } });
+  await settle();
+
+  await first.listeners.message(
+    { type: 'set-state', tabId: 10, level: 100, auto: true, normalize: true },
+    {},
+  );
+  assert.deepEqual(first.localStorage.siteStates, {
+    'https://notebook.google.com': { level: 100, auto: true, normalize: true },
+  });
+
+  // Closing the tab clears per-tab session state but keeps the saved site preference.
+  await first.listeners.tabRemoved(10);
+  assert.deepEqual(first.storage.autoTabs, []);
+  assert.deepEqual(first.localStorage.siteStates, {
+    'https://notebook.google.com': { level: 100, auto: true, normalize: true },
+  });
+
+  // Simulating a browser restart (empty session storage, preserved local storage):
+  const restarted = loadBackground({}, { localStorage: first.localStorage });
+  await settle();
+
+  // Opening the site in a brand-new tab restores the saved Auto + Normalize state and badge.
+  const restored = await getState(restarted.listeners, 42, {
+    tab: { id: 42 },
+    frameId: 0,
+    url: 'https://notebook.google.com/notebook/xyz',
+  });
+  assert.deepEqual(restored, { level: 100, auto: true, normalize: true });
+  assert.equal(restarted.badges.get(42).text, 'AUTO');
+
+  // Navigating that same tab to a different site switches to the other site's state (default 100%).
+  const otherSite = await getState(restarted.listeners, 42, {
+    tab: { id: 42 },
+    frameId: 0,
+    url: 'https://other.example/watch',
+  });
+  assert.deepEqual(otherSite, { level: 100, auto: false, normalize: false });
+  assert.equal(restarted.badges.get(42).text, '');
+
+  // Navigating back restores notebook.google.com again, and Reset clears the saved site entry.
+  const backAgain = await getState(restarted.listeners, 42, {
+    tab: { id: 42 },
+    frameId: 0,
+    url: 'https://notebook.google.com/notebook/xyz',
+  });
+  assert.deepEqual(backAgain, { level: 100, auto: true, normalize: true });
+
+  await restarted.listeners.message(
+    { type: 'set-state', tabId: 42, level: 100, auto: false, normalize: false },
+    {},
+  );
+  assert.deepEqual(restarted.localStorage.siteStates, {});
+});
+
+test('manifest version is 2.5.0', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '2.4.2');
+  assert.equal(manifest.version, '2.5.0');
 });
 
 async function main() {

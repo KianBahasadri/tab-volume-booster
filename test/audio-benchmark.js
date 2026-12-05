@@ -31,21 +31,21 @@ const THRESHOLDS = {
     minDynamicRangeDb: 12.0,
   },
   auto_norm: {
-    // Efficacy (maximum clean loudness + tight cross-source consistency)
-    minQuietLectureLufs: -10.5,
-    minNormalPodcastLufs: -11.5,
-    minPlosivePodcastLufs: -10.8,
-    minLoudMusicLufs: -8.8,
-    minDynamicPostQuietLufs: -10.5,
-    maxCrossSourceSpreadDb: 3.2,
-    maxDynamicRangeDb: 5.0,
-    // Quality guardrails
-    maxSteadyPeakDb: -0.05,
-    maxClippedPct: 0.01,
-    maxSineQuietThdPct: 0.5,
-    maxSineLoudThdPct: 0.5,
-    maxNoisyPauseDb: -27.5,
-    maxBurstOvershootMs: 30,
+    // Efficacy (maximum loud mode with warm soft-clipping + tight cross-source consistency)
+    minQuietLectureLufs: -8.3,
+    minNormalPodcastLufs: -9.2,
+    minPlosivePodcastLufs: -8.5,
+    minLoudMusicLufs: -6.8,
+    minDynamicPostQuietLufs: -8.3,
+    maxCrossSourceSpreadDb: 3.0,
+    maxDynamicRangeDb: 4.5,
+    // Quality guardrails (warm saturation allowed, zero digital clipping, clean pauses)
+    maxSteadyPeakDb: -0.1,
+    maxClippedPct: 0.0,
+    maxSineQuietThdPct: 5.5,
+    maxSineLoudThdPct: 5.5,
+    maxNoisyPauseDb: -23.0,
+    maxBurstOvershootMs: 10,
   },
   manual_norm_100: {
     // Efficacy (comfortable, consistent normalized loudness at 100%)
@@ -440,6 +440,7 @@ async function runSingle(fixture, mode) {
     createMediaElementSource() { return bufferSource; },
     createGain() { return oac.createGain(); },
     createDynamicsCompressor() { return oac.createDynamicsCompressor(); },
+    createWaveShaper() { return oac.createWaveShaper(); },
     createAnalyser() {
       const node = oac.createAnalyser();
       const origGet = node.getFloatTimeDomainData.bind(node);
