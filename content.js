@@ -5,26 +5,30 @@
   const maxLevel = 600;
   const noiseFloorDb = -45;
   const noiseFloor = 10 ** (noiseFloorDb / 20);
-  const autoSampleMs = 40;
-  const autoPeakHoldSeconds = 4;
-  const autoReleaseDbPerSecond = 1;
+  const autoSampleMs = 25;
+  const autoPeakHoldSeconds = 1.5;
+  const autoReleaseDbPerSecond = 4;
   const autoDeadbandDb = 0.5;
-  const autoAttackSeconds = 0.045;
-  const autoReleaseSeconds = 0.25;
-  const autoSnapPeak = 1.25;
-  const autoOvershootSmoothing = 0.25;
+  const autoAttackSeconds = 0.015;
+  const autoReleaseSeconds = 0.2;
+  const autoSnapRms = 0.72;
+  const autoImmediateSnapRms = 2.4;
+  const autoOvershootSmoothing = 0.16;
+  const autoMaxCrest = 1.55;
+  const autoTargetPeak = 0.92;
   const autoMinGain = 0.25;
-  const autoMaxGain = maxLevel / normalLevel;
-  const normalizeDeadbandDb = 1.5;
-  const normalizeAttackSeconds = 0.1;
-  const normalizeReleaseSeconds = 0.7;
-  const manualNormalizeTargetDb = -18;
-  const autoNormalizeTargetDb = -12;
+  const autoMaxGain = 20;
+  const normalizeDeadbandDb = 0.8;
+  const normalizeDbAlpha = 0.08;
+  const normalizeAttackSeconds = 0.015;
+  const normalizeReleaseSeconds = 0.5;
+  const manualNormalizeTargetDb = -18.5;
+  const autoNormalizeTargetDb = -10.0;
   const manualNormalizeMinGain = 0.2;
-  const manualNormalizeMaxGain = 3;
+  const manualNormalizeMaxGain = 14;
   const autoNormalizeMinGain = 0.2;
-  const autoNormalizeMaxGain = 4;
-  const autoMakeupGain = 2.5;
+  const autoNormalizeMaxGain = 24;
+  const autoMakeupGain = 1.75;
   const meterSampleMs = 35;
   const mediaEvents = ['playing', 'loadeddata', 'pause', 'ended', 'emptied', 'encrypted'];
   const tracked = new WeakSet();
@@ -51,9 +55,11 @@
   let outputAnalyser;
   let meterSamples;
   let normalizerGain = 1;
+  let normLevelDb = null;
   let trackedPeak = 0;
   let trackedPeakAt = 0;
   let lastAutoSampleAt = 0;
+  let hotFrames = 0;
   let autoInitialized = false;
   let loudnessTimer = 0;
   let meterTimer = 0;
@@ -303,11 +309,11 @@
     gain.gain.value = gainTarget();
 
     limiter = audioContext.createDynamicsCompressor();
-    limiter.threshold.value = -0.5;
+    limiter.threshold.value = -2.5;
     limiter.knee.value = 0;
     limiter.ratio.value = 20;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.08;
+    limiter.attack.value = 0;
+    limiter.release.value = 0.04;
 
     outputAnalyser = audioContext.createAnalyser();
     outputAnalyser.fftSize = 2048;
@@ -340,11 +346,11 @@
 
   function applyCompressor() {
     if (!compressor) return;
-    compressor.threshold.value = normalize ? -24 : 0;
-    compressor.knee.value = normalize ? 12 : 0;
-    compressor.ratio.value = normalize ? 6 : 1;
-    compressor.attack.value = normalize ? 0.01 : 0.003;
-    compressor.release.value = normalize ? 0.25 : 0.1;
+    compressor.threshold.value = normalize ? -12 : 0;
+    compressor.knee.value = normalize ? 8 : 0;
+    compressor.ratio.value = normalize ? 4 : 1;
+    compressor.attack.value = normalize ? 0.005 : 0.003;
+    compressor.release.value = normalize ? 0.16 : 0.1;
   }
 
   function resetAutoTracker() {
@@ -352,6 +358,8 @@
     trackedPeak = 0;
     trackedPeakAt = 0;
     lastAutoSampleAt = 0;
+    hotFrames = 0;
+    normLevelDb = null;
   }
 
   function applyMode(wasAuto, wasNormalize) {
@@ -359,6 +367,7 @@
     if (!gain || !normalizer) return;
 
     if (auto && !normalize && (!wasAuto || wasNormalize)) resetAutoTracker();
+    else if (normalize && (!wasNormalize || wasAuto !== auto)) normLevelDb = null;
 
     const now = audioContext.currentTime;
     const target = gainTarget();
@@ -397,33 +406,40 @@
     return normalize && level !== 0;
   }
 
-  function sampleAutoPeak(inputPeak) {
+  function sampleAutoPeak(inputPeak, inputRms) {
     const now = audioContext.currentTime;
     if (inputPeak < noiseFloor) {
       lastAutoSampleAt = now;
       return;
     }
 
+    const effectivePeak = Math.min(inputPeak, inputRms * autoMaxCrest);
+    const predictedRms = inputRms * normalizerGain;
+    hotFrames = predictedRms > autoSnapRms ? hotFrames + 1 : 0;
+
     if (!autoInitialized) {
       autoInitialized = true;
-      trackedPeak = inputPeak;
+      trackedPeak = effectivePeak;
       trackedPeakAt = now;
       lastAutoSampleAt = now;
     } else {
       const elapsed = Math.max(0, now - lastAutoSampleAt);
-      if (inputPeak > trackedPeak) {
-        if (inputPeak * normalizerGain > autoSnapPeak) trackedPeak = inputPeak;
-        else trackedPeak += (inputPeak - trackedPeak) * autoOvershootSmoothing;
+      if (effectivePeak > trackedPeak) {
+        if (predictedRms > autoImmediateSnapRms || hotFrames >= 2) {
+          trackedPeak = effectivePeak;
+        } else {
+          trackedPeak += (effectivePeak - trackedPeak) * autoOvershootSmoothing;
+        }
         trackedPeakAt = now;
       } else if (now - trackedPeakAt >= autoPeakHoldSeconds) {
-        // Hold peaks for 4 s, then release at 1 dB/s so quiet passages stay quiet.
+        // Hold peaks briefly, then release smoothly so quiet passages recover without pumping.
         const release = 10 ** (-(autoReleaseDbPerSecond * elapsed) / 20);
-        trackedPeak = Math.max(inputPeak, trackedPeak * release);
+        trackedPeak = Math.max(effectivePeak, trackedPeak * release);
       }
       lastAutoSampleAt = now;
     }
 
-    const desired = Math.min(autoMaxGain, Math.max(autoMinGain, 1 / trackedPeak));
+    const desired = Math.min(autoMaxGain, Math.max(autoMinGain, autoTargetPeak / trackedPeak));
     const errorDb = 20 * Math.log10(desired / normalizerGain);
     if (Math.abs(errorDb) <= autoDeadbandDb) return;
 
@@ -435,11 +451,18 @@
   }
 
   function sampleNormalizeRms(rms) {
-    const rmsDb = 20 * Math.log10(rms);
-    if (!Number.isFinite(rmsDb) || rmsDb < noiseFloorDb) return;
+    const instDb = 20 * Math.log10(rms);
+    if (!Number.isFinite(instDb) || instDb < noiseFloorDb) return;
 
     const targetDb = auto ? autoNormalizeTargetDb : manualNormalizeTargetDb;
-    const errorDb = targetDb - (rmsDb + 20 * Math.log10(normalizerGain));
+    const instErrorDb = targetDb - (instDb + 20 * Math.log10(normalizerGain));
+    if (normLevelDb === null || instErrorDb < -6) {
+      normLevelDb = instDb;
+    } else {
+      normLevelDb += (instDb - normLevelDb) * normalizeDbAlpha;
+    }
+
+    const errorDb = targetDb - (normLevelDb + 20 * Math.log10(normalizerGain));
     if (Math.abs(errorDb) <= normalizeDeadbandDb) return;
 
     const minGain = auto ? autoNormalizeMinGain : manualNormalizeMinGain;
@@ -467,19 +490,20 @@
     }
 
     inputAnalyser.getFloatTimeDomainData(loudnessSamples);
+    let inputPeak = 0;
+    let sum = 0;
+    for (const sample of loudnessSamples) {
+      const value = Math.abs(sample);
+      if (value > inputPeak) inputPeak = value;
+      sum += sample * sample;
+    }
+    const inputRms = Math.sqrt(sum / loudnessSamples.length);
     if (auto && !normalize) {
-      let inputPeak = 0;
-      for (const sample of loudnessSamples) {
-        const value = Math.abs(sample);
-        if (value > inputPeak) inputPeak = value;
-      }
-      sampleAutoPeak(inputPeak);
+      sampleAutoPeak(inputPeak, inputRms);
       return;
     }
 
-    let sum = 0;
-    for (const sample of loudnessSamples) sum += sample * sample;
-    sampleNormalizeRms(Math.sqrt(sum / loudnessSamples.length));
+    sampleNormalizeRms(inputRms);
   }
 
   function syncLoudnessTimer() {
