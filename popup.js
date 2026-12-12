@@ -365,10 +365,7 @@ async function syncTab(tabId, focus = false) {
     unavailablePage = false;
     for (const frameId of frameStatuses.keys()) connectMeter(frameId);
     renderState(level, auto, normalize);
-    if (focus) {
-      if (slider.disabled) autoButton.focus();
-      else slider.focus();
-    }
+    if (focus && !slider.disabled) slider.focus();
   } catch {
     if (requestId !== syncId) return;
     unavailablePage = true;

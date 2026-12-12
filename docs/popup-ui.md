@@ -8,7 +8,7 @@ Controls are rendered in Firefox's native toolbar `action` popup and in the `sid
 - The **Pin** button in the popup calls `browser.sidebarAction.open()` synchronously inside the click handler, then closes the popup. In the sidebar the same button reads **Unpin** and calls `browser.sidebarAction.close()`.
 - `popup.js` detects the sidebar with `browser.extension.getViews({ type: 'sidebar' })?.includes(window)`. The sidebar uses fluid width (`body.sidebar`), while the toolbar popup keeps its fixed `288px` width.
 - Pressing **Escape** closes the toolbar popup natively.
-- On open, `popup.js` queries the active tab, fetches its current `{ level, auto, normalize }` via `{ type: 'get-level', tabId }`, sends `{ type: 'query-status' }` to all frames in that tab, and focuses the slider (or the Auto button when Auto has hidden and disabled the slider).
+- On open, `popup.js` queries the active tab, fetches its current `{ level, auto, normalize }` via `{ type: 'get-level', tabId }`, sends `{ type: 'query-status' }` to all frames in that tab, and focuses the slider when enabled (leaving no button focused on open when Auto has hidden and disabled the slider).
 
 ## Styling and Controls
 

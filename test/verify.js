@@ -2842,9 +2842,29 @@ test('background saves per-site settings in local storage and restores them on r
   assert.deepEqual(restarted.localStorage.siteStates, {});
 });
 
-test('manifest version is 2.5.0', () => {
+test('popup focuses the slider on open only when enabled and never focuses Auto', async () => {
+  const autoPopup = await loadPopupReady({ state: { level: 250, auto: true, normalize: true } });
+  assert.equal(autoPopup.elements.auto.getAttribute('aria-pressed'), 'true');
+  assert.equal(autoPopup.elements.level.disabled, true);
+  assert.equal(autoPopup.elements.auto.focused, false);
+  assert.equal(autoPopup.elements.level.focused, false);
+
+  const manualPopup = await loadPopupReady({ state: { level: 100, auto: false } });
+  assert.equal(manualPopup.elements.level.disabled, false);
+  assert.equal(manualPopup.elements.level.focused, true);
+  assert.equal(manualPopup.elements.auto.focused, false);
+
+  const restrictedPopup = await loadPopupReady({
+    state: { level: 100, auto: false },
+    restricted: true,
+  });
+  assert.equal(restrictedPopup.elements.level.focused, false);
+  assert.equal(restrictedPopup.elements.auto.focused, false);
+});
+
+test('manifest version is 2.5.1', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '2.5.0');
+  assert.equal(manifest.version, '2.5.1');
 });
 
 async function main() {
